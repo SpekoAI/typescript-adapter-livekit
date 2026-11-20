@@ -1,6 +1,6 @@
 # @spekoai/adapter-livekit
 
-LiveKit Agents adapter for [Speko](https://speko.ai) - run your own LiveKit
+LiveKit Agents adapter for [Speko](https://speko.com) - run your own LiveKit
 agent worker and have Speko's router pick the best STT, LLM, and TTS provider
 per call. Failover is handled server-side; you don't ship provider API keys.
 
