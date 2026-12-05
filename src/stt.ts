@@ -901,9 +901,9 @@ export class SpekoSpeechStream extends stt.SpeechStream {
 }
 
 /** Raw PCM bytes backing a frame's Int16 samples, offset/length-safe. */
-function pcmBytes(frame: AudioFrame): Uint8Array {
+function pcmBytes(frame: AudioFrame): Uint8Array<ArrayBuffer> {
   const data = frame.data;
-  return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  return new Uint8Array(data.buffer as ArrayBuffer, data.byteOffset, data.byteLength);
 }
 
 function audioFrameDurationMs(frame: AudioFrame): number {

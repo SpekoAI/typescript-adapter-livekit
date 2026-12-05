@@ -582,7 +582,7 @@ describe('SpekoSpeechStream', () => {
 
     const find = () =>
       infoSpy.mock.calls.find(
-        ([line]) => typeof line === 'string' && line.includes('"marker":"stt_stream_summary"'),
+        ([line]: unknown[]) => typeof line === 'string' && line.includes('"marker":"stt_stream_summary"'),
       );
     await vi.waitFor(() => expect(find()).toBeDefined(), { timeout: 1000, interval: 5 });
     expect(JSON.parse(find()![0] as string)).toMatchObject({
