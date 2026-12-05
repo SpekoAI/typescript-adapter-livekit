@@ -88,7 +88,8 @@ export class SpekoTTS extends tts.TTS {
       throw new Error('SpekoTTS: sampleRate must be a whole number from 8000 to 192000');
     }
     super(sampleRate, NUM_CHANNELS, { streaming: false });
-    this.#options = options;
+    // A copy, so the validated host and key cannot be swapped after construction.
+    this.#options = Object.freeze({ ...options });
     this.#sampleRate = sampleRate;
   }
 

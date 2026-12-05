@@ -158,9 +158,22 @@ export class SpekoSTT extends stt.STT {
       const error = sdkFailure(err);
       // LiveKit's batch path (StreamAdapter) logs a thrown recognize error and
       // moves on, so without this event the lost utterance would be invisible.
-      // Recoverable: the call goes on with the next utterance.
-      if (this.listenerCount('error') > 0) {
-        this.emit('error', { type: 'stt_error', timestamp: Date.now(), label: this.label, error, recoverable: true });
+      // A transient fault is recoverable (the call goes on with the next
+      // utterance); a router refusal (key, credit) would fail every utterance.
+      // A re-emitting wrapper with no listener of its own makes emit throw:
+      // the rejection below must still reach the caller.
+      try {
+        if (this.listenerCount('error') > 0) {
+          this.emit('error', {
+            type: 'stt_error',
+            timestamp: Date.now(),
+            label: this.label,
+            error,
+            recoverable: error.retryable,
+          });
+        }
+      } catch {
+        // ignore
       }
       throw error;
     }
@@ -401,6 +414,7 @@ export class SpekoSpeechStream extends stt.SpeechStream {
   #format: { sampleRate: number; channels: number } | undefined;
   /** A frame read to learn the format but not yet sent (its connection dropped first). */
   #pendingFrame: AudioFrame | undefined;
+  #inflight: Promise<IteratorResult<AudioFrame | typeof stt.SpeechStream.FLUSH_SENTINEL>> | undefined;
   #framesReceived = 0;
   #finalsReceived = 0;
   #emptyFinalsDropped = 0;
@@ -546,11 +560,29 @@ export class SpekoSpeechStream extends stt.SpeechStream {
    * still pending (a PermanentStreamError when retrying cannot help).
    */
   /** Read the first audio frame (its format and the frame kept for sending); false when input ends first. */
+  /**
+   * The input queue's next item, shared across connections: at most one read
+   * is outstanding, and an item a retired connection was waiting for stays
+   * here for the next connection instead of being lost. Call #take() once
+   * the item is used.
+   */
+  #next(
+    inputIterator: AsyncIterator<AudioFrame | typeof stt.SpeechStream.FLUSH_SENTINEL>,
+  ): Promise<IteratorResult<AudioFrame | typeof stt.SpeechStream.FLUSH_SENTINEL>> {
+    this.#inflight ??= inputIterator.next();
+    return this.#inflight;
+  }
+
+  #take(): void {
+    this.#inflight = undefined;
+  }
+
   async #awaitFirstFrame(
     inputIterator: AsyncIterator<AudioFrame | typeof stt.SpeechStream.FLUSH_SENTINEL>,
   ): Promise<boolean> {
     while (!this.closed) {
-      const result = await inputIterator.next();
+      const result = await this.#next(inputIterator);
+      this.#take();
       if (result.done) return false;
       if (result.value === stt.SpeechStream.FLUSH_SENTINEL) continue;
       this.#pendingFrame = result.value;
@@ -574,8 +606,14 @@ export class SpekoSpeechStream extends stt.SpeechStream {
       let opened = false;
       let openTimer: ReturnType<typeof setTimeout>;
       let readyTimer: ReturnType<typeof setTimeout> | undefined;
-      // The control the router still owes an answer to, and its deadline.
-      let awaiting: 'input.commit' | 'session.close' | undefined;
+      // Answers the router still owes: one transcript.final per input.commit
+      // (send times by commit_id, oldest first) and session.closed after
+      // session.close. The oldest owed answer has a fixed deadline; other
+      // traffic does not extend it.
+      const owedCommits = new Map<string, number>();
+      let commitSeq = 0;
+      let commitIdsEchoed = false;
+      let closeSentAt: number | undefined;
       let responseTimer: ReturnType<typeof setTimeout> | undefined;
       let markReady: () => void = () => {};
       let markStopped: () => void = () => {};
@@ -628,17 +666,40 @@ export class SpekoSpeechStream extends stt.SpeechStream {
       }, this.#policy.openTimeoutMs);
       unrefTimer(openTimer);
 
-      /** (Re)arm the deadline for the router's next frame while `control` is unanswered. */
-      const expectAnswer = (control: 'input.commit' | 'session.close') => {
-        if (settled) return;
-        awaiting = control;
+      /** Arm the deadline of the oldest owed answer, if any. */
+      const armResponseDeadline = () => {
         clearTimeout(responseTimer);
+        if (settled) return;
+        const oldestCommit = owedCommits.values().next().value;
+        let sentAt: number;
+        let control: string;
+        if (closeSentAt !== undefined && (oldestCommit === undefined || closeSentAt < oldestCommit)) {
+          sentAt = closeSentAt;
+          control = 'session.close';
+        } else if (oldestCommit !== undefined) {
+          sentAt = oldestCommit;
+          control = 'input.commit';
+        } else {
+          return;
+        }
         const ms = this.#policy.responseTimeoutMs;
-        responseTimer = setTimeout(() => {
-          if (inputFinished) endedWithoutClosed(`got no answer to ${control} within ${ms}ms`);
-          else fail(new Error(`Speko streaming STT: no answer to ${control} within ${ms}ms`));
-        }, ms);
+        responseTimer = setTimeout(
+          () => {
+            if (inputFinished) endedWithoutClosed(`got no answer to ${control} within ${ms}ms`);
+            else fail(new Error(`Speko streaming STT: no answer to ${control} within ${ms}ms`));
+          },
+          Math.max(0, sentAt + ms - Date.now()),
+        );
         unrefTimer(responseTimer);
+      };
+      /** A non-interim final answers the commit it names, else (no echo) the oldest. */
+      const answerCommit = (commitId: unknown) => {
+        if (typeof commitId === 'string') owedCommits.delete(commitId);
+        else if (!commitIdsEchoed) {
+          const oldest = owedCommits.keys().next().value;
+          if (oldest !== undefined) owedCommits.delete(oldest);
+        }
+        armResponseDeadline();
       };
 
       const sendFrame = (frame: AudioFrame) => {
@@ -654,7 +715,9 @@ export class SpekoSpeechStream extends stt.SpeechStream {
           // audio has no header, so the first connection reads one frame first.
           if (this.#format === undefined) {
             while (true) {
-              const result = await inputIterator.next();
+              const result = await this.#next(inputIterator);
+              if (settled) return;
+              this.#take();
               if (result.done) {
                 inputFinished = true;
                 break;
@@ -696,7 +759,10 @@ export class SpekoSpeechStream extends stt.SpeechStream {
             this.#pendingFrame = undefined;
           }
           while (!inputFinished) {
-            const result = await inputIterator.next();
+            const result = await this.#next(inputIterator);
+            // A retired connection leaves the item for its replacement.
+            if (settled) return;
+            this.#take();
             if (result.done) {
               inputFinished = true;
               break;
@@ -704,8 +770,11 @@ export class SpekoSpeechStream extends stt.SpeechStream {
             const value = result.value;
             if (value === stt.SpeechStream.FLUSH_SENTINEL) {
               if (sttFlushEndpointEnabled() && ws.readyState === WS_OPEN) {
-                ws.send(JSON.stringify({ type: 'input.commit' }));
-                if (awaiting !== 'session.close') expectAnswer('input.commit');
+                commitSeq += 1;
+                const commitId = `c${commitSeq}`;
+                ws.send(JSON.stringify({ type: 'input.commit', commit_id: commitId }));
+                owedCommits.set(commitId, Date.now());
+                armResponseDeadline();
               }
               continue;
             }
@@ -719,7 +788,8 @@ export class SpekoSpeechStream extends stt.SpeechStream {
           if (inputFinished && ws.readyState === WS_OPEN) {
             // The router finishes outstanding transcripts, then sends session.closed.
             ws.send(JSON.stringify({ type: 'session.close' }));
-            expectAnswer('session.close');
+            closeSentAt = Date.now();
+            armResponseDeadline();
           }
         } catch (err) {
           // A failure pumping audio (e.g. send on a closing socket) is
@@ -742,11 +812,10 @@ export class SpekoSpeechStream extends stt.SpeechStream {
         } catch {
           return;
         }
-        // Any frame is progress toward the owed answer.
-        if (awaiting !== undefined) expectAnswer(awaiting);
         switch (frame['type']) {
           case 'session.ready':
             clearTimeout(readyTimer);
+            commitIdsEchoed = frame['commit_ids'] === true;
             markReady();
             return;
           case 'transcript.delta':
@@ -755,11 +824,7 @@ export class SpekoSpeechStream extends stt.SpeechStream {
           case 'transcript.final':
             // An interim final closes part of a segment still being spoken.
             this.#emitTranscript(frame['text'], true, frame['segments'], frame['interim'] === true);
-            if (awaiting === 'input.commit' && frame['interim'] !== true) {
-              // The commit is answered.
-              awaiting = undefined;
-              clearTimeout(responseTimer);
-            }
+            if (frame['interim'] !== true && owedCommits.size > 0) answerCommit(frame['commit_id']);
             return;
           case 'session.closed':
             if (inputFinished) {
@@ -804,6 +869,11 @@ export class SpekoSpeechStream extends stt.SpeechStream {
           new Error(`Speko streaming STT ${how} before session.closed; the last words may be lost`),
         );
         settle(true);
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
       };
 
       ws.onerror = () => {
@@ -954,7 +1024,8 @@ export class SpekoSpeechStream extends stt.SpeechStream {
   ): Promise<void> {
     try {
       while (!this.closed) {
-        const { done } = await inputIterator.next();
+        const { done } = await this.#next(inputIterator);
+        this.#take();
         if (done) break;
       }
     } catch {

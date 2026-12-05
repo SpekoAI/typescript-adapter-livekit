@@ -1,5 +1,6 @@
-import { initializeLogger, llm, stt, tts } from '@livekit/agents';
-import type { CompleteParams, CompleteStreamEvent, Speko } from '@spekoai/sdk';
+import { APITimeoutError, initializeLogger, llm, stt, tts } from '@livekit/agents';
+import { AudioFrame } from '@livekit/rtc-node';
+import { type CompleteParams, type CompleteStreamEvent, type Speko, SpekoApiError } from '@spekoai/sdk';
 import { describe, expect, it, vi } from 'vitest';
 
 import { createSpekoComponents } from './components.js';
@@ -161,6 +162,44 @@ describe('createSpekoComponents', () => {
       voice: 'v1',
       audio: { encoding: 'pcm_s16le', sample_rate_hz: 16_000, channels: 1 },
       options: { provider_options: { cartesia: { speed: 1.1 } } },
+    });
+  });
+
+  describe('batch STT failures through the returned component', () => {
+    const frame = () => new AudioFrame(new Int16Array(1600), 16_000, 1, 1600);
+    function batch(error: Error) {
+      const { speko } = makeFakeSpeko();
+      const transcribe = speko.transcribe as unknown as ReturnType<typeof vi.fn>;
+      transcribe.mockRejectedValue(error);
+      const components = createSpekoComponents({
+        speko,
+        language: 'en',
+        vad: makeFakeVAD(),
+        sttStreaming: false,
+        ...streamingCreds,
+      });
+      return { stt: components.stt, transcribe };
+    }
+
+    it('rejects with the classified timeout when nobody listens for errors', async () => {
+      const { stt: batchStt, transcribe } = batch(new DOMException('This operation was aborted', 'AbortError'));
+      await expect(batchStt.recognize(frame())).rejects.toBeInstanceOf(APITimeoutError);
+      expect(transcribe).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports a timeout as recoverable and a router refusal as unrecoverable', async () => {
+      for (const [error, recoverable] of [
+        [new DOMException('This operation was aborted', 'AbortError'), true],
+        [new SpekoApiError('no credit', 402, 'insufficient_credit', { retryable: false }), false],
+      ] as const) {
+        const { stt: batchStt, transcribe } = batch(error);
+        const events: { recoverable: boolean }[] = [];
+        batchStt.on('error', (e) => events.push(e));
+        await expect(batchStt.recognize(frame())).rejects.toThrow();
+        expect(transcribe).toHaveBeenCalledTimes(1);
+        expect(events).toHaveLength(1);
+        expect(events[0]!.recoverable).toBe(recoverable);
+      }
     });
   });
 });

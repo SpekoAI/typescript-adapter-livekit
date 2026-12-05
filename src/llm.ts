@@ -1,4 +1,11 @@
-import { type APIConnectOptions, APIError, DEFAULT_API_CONNECT_OPTIONS, llm, log } from '@livekit/agents';
+import {
+  type APIConnectOptions,
+  APIError,
+  APITimeoutError,
+  DEFAULT_API_CONNECT_OPTIONS,
+  llm,
+  log,
+} from '@livekit/agents';
 import type {
   FunctionTool,
   InputItem,
@@ -168,7 +175,9 @@ class SpekoLLMStream extends llm.LLMStream {
       // run the tool again.
       const error = sdkFailure(err);
       if (this.#outputQueued && error.retryable) {
-        throw new APIError(`${error.message} (after output started; not retried)`, { retryable: false });
+        const message = `${error.message} (after output started; not retried)`;
+        if (error instanceof APITimeoutError) throw new APITimeoutError({ message, options: { retryable: false } });
+        throw new APIError(message, { retryable: false });
       }
       throw error;
     }

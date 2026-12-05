@@ -328,16 +328,28 @@ describe('SpekoTTS', () => {
   });
 
   it('rejects a sample rate outside 8000 to 192000 or not a whole number, and requires language, routerUrl and apiKey', () => {
-    const { createWebSocket } = fakeRouter(() => {});
+    const { sockets, createWebSocket } = fakeRouter(() => {});
     for (const sampleRate of [7999, 192_001, 22_050.5]) {
       expect(() => makeTts(createWebSocket, { sampleRate })).toThrow(/sampleRate/);
     }
     expect(() => makeTts(createWebSocket, { language: '' })).toThrow(/language is required/);
-    for (const routerUrl of ['', 'http://', 'router.example.test', 'https:///relay']) {
+    for (const routerUrl of ['', 'http://', 'router.example.test', 'https:///relay', 'https:/\\relay', 'https:\t//relay']) {
       expect(() => makeTts(createWebSocket, { routerUrl }), routerUrl).toThrow(/routerUrl must be/);
     }
+    expect(sockets).toHaveLength(0);
     expect(() => makeTts(createWebSocket, { apiKey: 'sk_live_x' })).toThrow(/sk_speko_/);
     expect(() => makeTts(createWebSocket, { routing: { mode: 'explict' } as never })).toThrow(/routing.mode/);
+  });
+
+  it('keeps the validated router host and key when the caller changes its options object', async () => {
+    const { sockets, createWebSocket } = fakeRouter(speaking([silentPcm(24_000, 20)]));
+    const options: SpekoTTSOptions = { routerUrl: ROUTER, apiKey: 'sk_speko_test', language: 'en', createWebSocket };
+    const tts = new SpekoTTS(options);
+    options.routerUrl = 'https://elsewhere.example.test';
+    options.apiKey = 'sk_speko_other';
+    await collect(tts);
+    expect(sockets[0]!.url).toBe('wss://router.example.test/v1/tts/stream');
+    expect(sockets[0]!.headers['Authorization']).toBe('Bearer sk_speko_test');
   });
 
   it('throws on stream(): it synthesizes one sentence per session', () => {

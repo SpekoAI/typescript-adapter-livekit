@@ -40,7 +40,9 @@ export function validateRouterTarget(routerUrl: string, apiKey: string, who: str
   }
   // The parser promotes a path segment to the host when the authority is
   // empty ("https:///relay"), so the raw string must carry one too.
-  const authority = /^https?:\/\/[^/?#]/i.test(routerUrl);
+  // Backslashes, whitespace and control characters are separators or are
+  // dropped by the parser, so they could also hide an empty authority.
+  const authority = /^https?:\/\/[^/?#]/i.test(routerUrl) && !/[\\\s\x00-\x1f\x7f]/.test(routerUrl);
   if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.hostname === '' || !authority) {
     throw new Error(`${who}: routerUrl must be an absolute http(s) URL, got ${JSON.stringify(routerUrl)}`);
   }
