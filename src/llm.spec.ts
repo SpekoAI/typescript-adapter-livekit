@@ -146,7 +146,7 @@ describe('SpekoLLM', () => {
   async function runFailing(speko: Speko, maxRetry: number) {
     const model = new SpekoLLM({ speko });
     const errors: { retryable: boolean }[] = [];
-    model.on('error', (e: { error: { retryable: boolean } }) => errors.push(e.error));
+    model.on('error', (e) => errors.push(e.error as unknown as { retryable: boolean }));
     let response: Awaited<ReturnType<llm.LLMStream['collect']>> | undefined;
     try {
       response = await model
