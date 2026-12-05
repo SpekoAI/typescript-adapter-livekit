@@ -34,7 +34,7 @@ afterAll(() => {
 });
 
 describe('emitted adapter request version', () => {
-  it('preserves the native factory arguments with present, blank, and absent sessions', () => {
+  it('sends the package version as the User-Agent on the streaming upgrade', () => {
     const output = execFileSync(process.execPath, ['scripts/check-package-version.mjs'], {
       cwd: fixtureRoot,
       timeout: 10_000,
@@ -43,7 +43,7 @@ describe('emitted adapter request version', () => {
     expect(output).toContain(`${manifest.name}/${manifest.version}`);
   });
 
-  it('blocks publication when metadata changes without the emitted native marker', () => {
+  it('blocks publication when package.json and src/version.ts disagree', () => {
     writeFileSync(
       join(fixtureRoot, 'package.json'),
       JSON.stringify({ ...manifest, version: '0.0.0-version-probe' }),
@@ -55,9 +55,7 @@ describe('emitted adapter request version', () => {
           timeout: 10_000,
           stdio: 'pipe',
         }),
-      ).toThrow(
-        'Adapter factory headers must match package.json and preserve auth/session arguments',
-      );
+      ).toThrow('src/version.ts must match package.json');
     } finally {
       writeFileSync(join(fixtureRoot, 'package.json'), JSON.stringify(manifest));
     }

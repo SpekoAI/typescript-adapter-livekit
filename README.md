@@ -1,18 +1,22 @@
 # @spekoai/adapter-livekit
 
-LiveKit Agents adapter for [Speko](https://speko.com) - run your own LiveKit
-agent worker and have Speko's router pick the best STT, LLM, and TTS provider
-per call. Failover is handled server-side; you don't ship provider API keys.
+LiveKit Agents adapter for [Speko](https://speko.com): run your own LiveKit
+agent worker and send its STT, LLM and TTS through the Speko router. The router
+picks the provider for each request (or the one you pin) and fails over on its
+side; you ship no provider API keys.
+
+1.0 is built on `@spekoai/sdk` 1.x and the router API. It is published under
+the `next` dist-tag. Upgrading from 0.x: see [MIGRATION.md](./MIGRATION.md).
 
 ## Install
 
 ```sh
-npm install @spekoai/sdk @spekoai/adapter-livekit \
+npm install @spekoai/sdk@next @spekoai/adapter-livekit@next \
             @livekit/agents @livekit/agents-plugin-silero @livekit/rtc-node
 ```
 
-`@livekit/agents` and `@livekit/rtc-node` are declared as peer dependencies so
-you control the version you run against.
+`@spekoai/sdk` (^1.0.0), `@livekit/agents` and `@livekit/rtc-node` are peer
+dependencies, so you control the versions you run against. Node 22 or newer.
 
 ## Usage
 
@@ -30,10 +34,10 @@ import { Speko } from '@spekoai/sdk';
 import { createSpekoComponents } from '@spekoai/adapter-livekit';
 import { fileURLToPath } from 'node:url';
 
-const SPEKO_API_KEY = process.env.SPEKO_API_KEY!;
-const SPEKO_BASE_URL = process.env.SPEKO_BASE_URL ?? 'https://api.speko.dev';
+const apiKey = process.env.SPEKO_API_KEY!; // sk_speko_...
+const routerUrl = process.env.SPEKO_ROUTER_URL!;
 
-const speko = new Speko({ apiKey: SPEKO_API_KEY, baseUrl: SPEKO_BASE_URL });
+const speko = new Speko({ apiKey, routerUrl });
 
 export default defineAgent({
   prewarm: async (proc: JobProcess) => {
@@ -45,128 +49,122 @@ export default defineAgent({
     const { stt, llm, tts } = createSpekoComponents({
       speko,
       vad,
-      intent: {
-        language: 'en-US',
-        optimizeFor: 'balanced',
+      language: 'en-US',
+      routing: {
+        llm: { mode: 'auto', objective: 'latency' },
+        tts: { mode: 'explicit', provider: 'cartesia', model: 'sonic-3' },
       },
-      // Streaming STT is the default and opens its own WebSocket, so it needs
-      // the base URL and key explicitly: the Speko client keeps both private.
-      // Drop these two lines only if you also set `sttStreaming: false`.
-      sttBaseUrl: SPEKO_BASE_URL,
-      sttApiKey: SPEKO_API_KEY,
+      // The TTS and the streaming STT open their own sockets to the router,
+      // so they need its URL and the key: the Speko client keeps both private.
+      routerUrl,
+      apiKey,
     });
 
     const session = new voice.AgentSession({ vad, stt, llm, tts });
-
     await session.start({
-      agent: new voice.Agent({
-        instructions: 'You are a helpful voice assistant. Be concise.',
-      }),
+      agent: new voice.Agent({ instructions: 'You are a helpful voice assistant. Be concise.' }),
       room: ctx.room,
     });
-
     await ctx.connect();
-
-    session.generateReply({
-      instructions: 'Greet the user and offer your assistance.',
-    });
+    session.generateReply({ instructions: 'Greet the user and offer your assistance.' });
   },
 });
 
-cli.runApp(
-  new ServerOptions({
-    agent: fileURLToPath(import.meta.url),
-    agentName: 'speko-demo',
-  }),
-);
+cli.runApp(new ServerOptions({ agent: fileURLToPath(import.meta.url), agentName: 'speko-demo' }));
 ```
 
-`createSpekoComponents` returns `{ stt, llm, tts }` ready to drop into a
-`voice.AgentSession`. By default `stt` is a native streaming `SpekoSTT` over
-`GET /v1/transcribe/stream`; `tts` is `SpekoTTS` wrapped with
-[`tts.StreamAdapter`](https://docs.livekit.io/agents/) + a sentence tokenizer.
-Pass `sttStreaming: false` to get the older VAD-bounded batch STT wrapped in
-`stt.StreamAdapter` instead, in which case `sttBaseUrl`/`sttApiKey` are not
-needed.
+`createSpekoComponents` returns `{ stt, llm, tts }` for a `voice.AgentSession`:
 
-If you want more control, you can use the classes directly:
+- `stt`: a streaming `SpekoSTT` on the router's `GET /v1/stt/stream`
+  WebSocket. With `sttStreaming: false` it is the batch `SpekoSTT` (one
+  `POST /v1/stt/transcriptions` per VAD-bounded utterance) wrapped in
+  `stt.StreamAdapter`.
+- `llm`: `SpekoLLM` on `POST /v1/llm/responses`, streamed, with LiveKit's tools.
+- `tts`: `SpekoTTS` on the router's `GET /v1/tts/stream` WebSocket, one
+  session per sentence, wrapped in `tts.StreamAdapter` with a sentence
+  tokenizer. Audio is played as it arrives, before the sentence is fully
+  synthesized.
+
+### Routing and fallback
+
+Each stage takes the router's `routing` object (the `Routing` type from
+`@spekoai/sdk`):
+
+- `{ mode: 'auto', objective?, allow_providers?, deny_providers? }`: the router
+  ranks providers (`objective` is `balanced`, `quality`, `latency` or
+  `cost`; omitted means `balanced`) and fails over to the next one inside
+  that set. This is the fallback: limit it with `allow_providers` or
+  `deny_providers`.
+- `{ mode: 'explicit', provider, model }`: one provider and model, no failover.
+
+A stage left out of `routing` is routed `auto`/`balanced`. Only the chosen
+arm's fields are sent: the router refuses fields of the other arm.
+
+### Using the classes directly
 
 ```ts
-import { SpekoSTT, SpekoLLM, SpekoTTS } from '@spekoai/adapter-livekit';
-import { stt, tts, tokenize } from '@livekit/agents';
+import { SpekoLLM, SpekoSTT, SpekoTTS } from '@spekoai/adapter-livekit';
+import { stt, tokenize, tts } from '@livekit/agents';
 
-// Streaming STT: drop straight into the session, no StreamAdapter.
+// Streaming STT: goes straight into the session.
 const streamingSTT = new SpekoSTT({
   speko,
-  intent,
+  language: 'en-US',
   streaming: true,
-  baseUrl: SPEKO_BASE_URL,
-  apiKey: SPEKO_API_KEY,
+  routerUrl,
+  apiKey,
+  keywords: ['Speko'], // streaming only
 });
 
-// Batch STT: constructing SpekoSTT directly defaults to the VAD-bounded path,
-// which must be wrapped.
-const batchSTT = new SpekoSTT({ speko, intent });
-const wrappedSTT = new stt.StreamAdapter(batchSTT, vad);
+// Batch STT (the default for direct construction) must be wrapped.
+const batchSTT = new stt.StreamAdapter(new SpekoSTT({ speko, language: 'en-US' }), vad);
 
-const spekoLLM = new SpekoLLM({ speko, intent, temperature: 0.7 });
+const spekoLLM = new SpekoLLM({ speko, routing: { mode: 'auto', objective: 'quality' }, temperature: 0.7 });
 
-// `voice` is a provider voice id, not a model name. Fetch ids from
-// `GET /v1/voices`; the one below is Cartesia's "Katie (American female)".
-const spekoTTS = new SpekoTTS({
-  speko,
-  intent,
-  voice: 'f786b574-daa5-4673-aa0c-cbe3e8534c02',
-});
-const wrappedTTS = new tts.StreamAdapter(
-  spekoTTS,
+const spekoTTS = new tts.StreamAdapter(
+  new SpekoTTS({ routerUrl, apiKey, language: 'en-US', voice: 'f786b574-daa5-4673-aa0c-cbe3e8534c02', sampleRate: 24000 }),
   new tokenize.basic.SentenceTokenizer(),
 );
 ```
 
-## Behavior and limits (v1)
+## Behavior and limits
 
-- **STT streams by default.** `createSpekoComponents` opens a native WebSocket
-  to `GET /v1/transcribe/stream` and emits interim + final transcripts as the
-  provider produces them; your VAD is still used for turn detection. The older
-  VAD-bounded path (one WAV per utterance to `POST /v1/transcribe`) is behind
-  `sttStreaming: false`, and is also what you get when you construct `SpekoSTT`
-  directly without `streaming: true`.
-- **TTS is sentence-bounded in LiveKit.** `/v1/synthesize` streams audio bytes,
-  while `tts.StreamAdapter` still splits assistant text into sentences before
-  calling Speko.
-- **Tool calls are supported through `/v1/complete`.** Inline tools return to
-  the LiveKit runtime; registered webhook/builtin tools can be executed by the
-  Speko server and folded into the next provider turn.
-- **TTS output format.** The adapter accepts `audio/pcm;rate=NNNN` (Cartesia)
-  and `audio/wav`. It throws on `audio/mpeg` (ElevenLabs MP3) - for v1, pick
-  a routing intent that prefers Cartesia, or ask Speko to normalise output
-  to PCM server-side before you upgrade.
-- **TTS output sample rate.** Whatever rate the routed provider produces (24 kHz
-  for most, 48 kHz for Gradium, 16 kHz for Amazon Polly) is resampled
-  to the `sampleRate` the TTS advertises, so the declared rate is always what
-  LiveKit receives. Matching rates cost nothing.
-- **STT input format.** Mono PCM16. The adapter encodes whatever sample rate
-  the LiveKit `AudioFrame` carries into the WAV header it uploads; Speko / the
-  downstream STT providers handle resampling.
+- **Keys and hosts.** Every call goes to the router with your `sk_speko_` key:
+  the LLM and batch STT through `speko`, and the TTS and streaming STT
+  sockets with the `routerUrl` and `apiKey` you pass. Nothing goes to the cell.
+- **STT keywords** (at most 100 terms of at most 64 characters) are sent on the
+  streaming session only. The router takes no STT options on batch
+  transcription, so `keywords` with batch STT throws at construction.
+- **STT input.** Mono 16-bit PCM at the rate of the LiveKit frames; the
+  streaming session declares that rate in `session.configure`.
+- **STT resilience.** A dropped socket reconnects with jittered backoff as a
+  new router session. Close codes 4400, 4401 and 1008, and a router `error`
+  frame with `retryable: false`, end the stream at once; giving up emits a
+  `recoverable: false` `stt_error` on the STT. With
+  `SPEKO_STT_FLUSH_ENDPOINT=true`, a flush (`SpekoSTT.flushActiveStreams()` at
+  end of speech) sends `input.commit`, which the router answers with one
+  final transcript.
+- **TTS output.** 16-bit mono PCM at `ttsOptions.sampleRate` (8000 to 192000,
+  default 24000), queued in 20 ms frames as the router streams it. The router
+  returns exactly that format, so nothing is decoded or resampled. A failure
+  before any audio is retried by LiveKit when the router says it may be; once
+  audio has played the sentence is not retried, so it is never said twice.
+- **LLM.** `max_output_tokens` defaults to 1024 (`llm.maxTokens`). The router
+  has no tool choice or parallel-call switch, so LiveKit's `toolChoice` and
+  `parallelToolCalls` are not sent. Tools passed to `createSpekoComponents`
+  are sent on every turn next to LiveKit's runtime tools; a runtime tool wins
+  on a name clash.
+- **Errors.** Router and SDK errors become LiveKit `APIError`s; the router's
+  `retryable` verdict decides whether LiveKit retries.
 
 ## Development
 
 ```sh
-# from the monorepo root
-pnpm install
-pnpm nx run @spekoai/adapter-livekit:typecheck
-pnpm nx run @spekoai/adapter-livekit:build
-pnpm nx run @spekoai/adapter-livekit:test
+npm install --no-save
+npm run build
+npm run typecheck
+npm test
 ```
 
-### Smoke test against a local proxy
-
-1. Start the Speko server: `npx nx run @spekoai/server:serve`.
-2. Scaffold a LiveKit agent outside the monorepo (or in `scratch/`) with
-   `lk agent init my-agent --template agent-starter-node`.
-3. Link this package with `npm link` (or copy the snippet above into the
-   `agent.ts` file).
-4. Set `SPEKO_API_KEY` against your local server and run `pnpm dev`.
-5. Open the LiveKit Agents Playground, connect, and speak - you should see the
-   full STT -> LLM -> TTS round-trip flowing through the Speko proxy.
+CI (`.github/workflows/ci.yml`) builds `@spekoai/sdk` from its `next` branch at
+a pinned commit until 1.x is on npm.

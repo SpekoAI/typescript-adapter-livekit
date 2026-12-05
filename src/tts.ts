@@ -1,123 +1,90 @@
-import { type APIConnectOptions, APIError, AudioByteStream, log, tts } from '@livekit/agents';
+import {
+  type APIConnectOptions,
+  APIConnectionError,
+  APIError,
+  AudioByteStream,
+  log,
+  tts,
+} from '@livekit/agents';
 import type { AudioFrame } from '@livekit/rtc-node';
-import type {
-  PipelineConstraints,
-  Speko,
-  SynthesizeResult,
-  SynthesizeStreamResult,
-} from '@spekoai/sdk';
+import type { ProviderOptions, Routing } from '@spekoai/sdk';
 
-import { createSampleRateNormalizer, parseWav, pcmSampleRateFromContentType } from './audio.js';
-import { isAbortError, SpekoAdapterError, toFrameworkApiError } from './errors.js';
-import { type Intent, validateIntent } from './intent.js';
+import { isAbortError, toFrameworkApiError } from './errors.js';
+import { routingWire, validateLanguage } from './routing.js';
+import {
+  defaultCreateWebSocket,
+  PERMANENT_WS_CLOSE_CODES,
+  routerWsUrl,
+  unrefTimer,
+  type WebSocketFactory,
+  WS_OPEN,
+} from './socket.js';
+import { USER_AGENT } from './version.js';
 
-/**
- * Default output sample rate advertised to the LiveKit `AgentSession`. Most
- * routed providers emit 24 kHz mono PCM, but not all: the gateway's
- * `CONTENT_TYPE` map (apps/server/src/routes/synthesize.ts) serves 48 kHz for
- * Hume and Gradium and 16 kHz for Amazon Polly. A response at any other rate is
- * resampled to this one rather than rejected - see
- * {@link SpekoTTSChunkedStream}. Any provider that emits `audio/mpeg` is still
- * rejected: v1 ships no MP3 decoder.
- */
+/** Default output sample rate. The router returns audio at exactly the rate asked for. */
 const DEFAULT_SAMPLE_RATE = 24_000;
 const NUM_CHANNELS = 1;
-
-/**
- * The gateway reports the routed provider's real audio format on
- * `X-Speko-Audio-Format` as well as `Content-Type`. The header is the
- * authoritative field (an intermediary can rewrite `Content-Type`, and a
- * failover changes the rate without the caller ever asking for it), so read it
- * when the SDK surfaces it and fall back to `contentType` otherwise.
- *
- * The fallback is load-bearing, not defensive: `SynthesizeStreamResult` in
- * `@spekoai/sdk` 0.4.x/0.5.x exposes only `contentType`, and this adapter
- * supports that whole range. Since the gateway sets both fields to the same
- * value, the fallback is exact today; the header lookup is what keeps this
- * correct once the SDK starts surfacing it.
- */
-function resolveResponseAudioFormat(streamed: SynthesizeStreamResult): string {
-  const source = streamed as unknown as {
-    audioFormat?: unknown;
-    headers?: Record<string, unknown>;
-  };
-  if (typeof source.audioFormat === 'string' && source.audioFormat.length > 0) {
-    return source.audioFormat;
-  }
-  const header = source.headers?.['x-speko-audio-format'];
-  if (typeof header === 'string' && header.length > 0) return header;
-  return streamed.contentType;
-}
+/** A socket that never opens would never fire open, close or error. */
+const OPEN_TIMEOUT_MS = 10_000;
 
 export interface SpekoTTSOptions {
-  speko: Speko;
-  intent: Intent;
-  /** Optional Speko voice session id forwarded for usage attribution. */
-  sessionId?: string;
-  /** Voice id override forwarded to the Speko proxy. */
+  /** The Speko router host (`SPEKO_ROUTER_URL`). */
+  routerUrl: string;
+  /** Speko API key (`sk_speko_...`). */
+  apiKey: string;
+  /** BCP-47 language of the agent's speech. The router picks a voice for it in auto mode. */
+  language: string;
+  /** The router's routing for every synthesis. Omitted, the router picks. */
+  routing?: Routing;
+  /** Voice id. Optional in auto mode: the router picks a default voice. */
   voice?: string;
-  /** Forwarded speech speed override. */
-  speed?: number;
   /**
-   * Forwarded speaking-style instruction (tone/pace/emotion). The Speko router
-   * applies it only when the resolved TTS model is instruction-capable, so it's
-   * safe to set unconditionally.
+   * The vendor's own settings by provider, sent as `options.provider_options`,
+   * e.g. `{ cartesia: { speed: 1.1 } }` or `{ elevenlabs: { stability: 0.5 } }`.
    */
-  instructions?: string;
+  providerOptions?: ProviderOptions;
   /**
-   * Output sample rate advertised to the LiveKit agent. Every frame this
-   * instance emits is at this rate: a routed provider that produces a different
-   * rate (48 kHz Hume/Gradium, 16 kHz Polly) is resampled to it. Defaults to
-   * 24000, which most providers emit natively and therefore costs no resampling.
+   * Output sample rate advertised to the LiveKit agent and asked of the
+   * router, 8000 to 192000. Defaults to 24000.
    */
   sampleRate?: number;
-  /** Optional allow-list constraints. */
-  constraints?: PipelineConstraints;
+  /** Optional Speko voice session id, used only to tag log lines. */
+  sessionId?: string;
+  /**
+   * Test seam: the socket factory. Production leaves this unset (global
+   * WHATWG WebSocket).
+   * @internal
+   */
+  createWebSocket?: WebSocketFactory;
 }
 
 /**
- * LiveKit Agents TTS adapter that delegates synthesis to the Speko proxy
- * (`POST /v1/synthesize`). The router picks the best TTS provider per intent
- * and fails over automatically.
+ * LiveKit Agents TTS adapter on the Speko router's streaming synthesis
+ * (`GET /v1/tts/stream`). Each sentence is one router session:
+ * `session.configure`, then the text as one committed utterance after
+ * `session.ready`. The 16-bit mono PCM at {@link SpekoTTSOptions.sampleRate}
+ * is queued in 20 ms frames as it arrives, so playback starts before the
+ * sentence is fully synthesized.
  *
- * The Speko REST response streams audio bytes. This class is still wrapped
- * with `tts.StreamAdapter` + a sentence tokenizer to plug into a
- * `voice.AgentSession`, or use `createSpekoComponents()` which does that for
- * you.
- *
- * **Audio format constraint**: the adapter accepts either `audio/pcm;rate=NNNN`
- * or `audio/wav`. The Speko router asks every supported TTS for PCM upstream
- * (Cartesia natively, ElevenLabs via `output_format=pcm_24000`), so MP3 should
- * never reach the adapter in v1; if it does, `decodeSynthesisResult` throws.
- *
- * **Sample rate**: the response rate is read per request and resampled to the
- * declared {@link SpekoTTSOptions.sampleRate}, so routing to a 48 kHz or 16 kHz
- * provider - or failing over onto one mid-call, which the caller never sees - is
- * handled rather than fatal.
+ * Wrap with `tts.StreamAdapter` + a sentence tokenizer to plug into a
+ * `voice.AgentSession`, or use `createSpekoComponents()`, which does that.
  */
 export class SpekoTTS extends tts.TTS {
   label = 'speko.TTS';
-  readonly #speko: Speko;
-  readonly #intent: Intent;
-  readonly #sessionId: string | undefined;
-  readonly #voice?: string;
-  readonly #speed?: number;
-  readonly #instructions?: string;
+  readonly #options: SpekoTTSOptions;
   readonly #sampleRate: number;
-  readonly #constraints: PipelineConstraints | undefined;
 
   constructor(options: SpekoTTSOptions) {
-    validateIntent(options.intent);
+    validateLanguage(options.language);
+    if (!options.routerUrl) throw new Error('SpekoTTS: routerUrl is required (the Speko router host)');
+    if (!options.apiKey) throw new Error('SpekoTTS: apiKey is required');
     const sampleRate = options.sampleRate ?? DEFAULT_SAMPLE_RATE;
+    if (!Number.isInteger(sampleRate) || sampleRate < 8000 || sampleRate > 192_000) {
+      throw new Error('SpekoTTS: sampleRate must be a whole number from 8000 to 192000');
+    }
     super(sampleRate, NUM_CHANNELS, { streaming: false });
-    this.#speko = options.speko;
-    this.#intent = options.intent;
-    this.#sessionId = options.sessionId;
-    this.#voice = options.voice;
-    this.#speed = options.speed;
-    this.#instructions = options.instructions;
+    this.#options = options;
     this.#sampleRate = sampleRate;
-    this.#constraints = options.constraints;
   }
 
   override get provider(): string {
@@ -136,14 +103,8 @@ export class SpekoTTS extends tts.TTS {
     return new SpekoTTSChunkedStream({
       text,
       tts: this,
-      speko: this.#speko,
-      intent: this.#intent,
-      sessionId: this.#sessionId,
-      voice: this.#voice,
-      speed: this.#speed,
-      instructions: this.#instructions,
-      expectedSampleRate: this.#sampleRate,
-      constraints: this.#constraints,
+      options: this.#options,
+      sampleRate: this.#sampleRate,
       connOptions,
       abortSignal,
     });
@@ -151,7 +112,7 @@ export class SpekoTTS extends tts.TTS {
 
   override stream(_options?: { connOptions?: APIConnectOptions }): tts.SynthesizeStream {
     throw new Error(
-      'SpekoTTS does not support native text-input streaming; it synthesizes one sentence request at a time. ' +
+      'SpekoTTS does not support native text-input streaming; it synthesizes one sentence session at a time. ' +
         'Wrap this instance with `new tts.StreamAdapter(spekoTts, sentenceTokenizer)` ' +
         'from @livekit/agents, or pass it through `createSpekoComponents()` which ' +
         'returns a ready-to-use StreamAdapter-wrapped TTS.',
@@ -162,441 +123,219 @@ export class SpekoTTS extends tts.TTS {
 interface SpekoTTSChunkedStreamArgs {
   text: string;
   tts: SpekoTTS;
-  speko: Speko;
-  intent: Intent;
-  sessionId?: string;
-  voice?: string;
-  speed?: number;
-  instructions?: string;
-  expectedSampleRate: number;
-  constraints?: PipelineConstraints;
+  options: SpekoTTSOptions;
+  sampleRate: number;
   connOptions?: APIConnectOptions;
   abortSignal?: AbortSignal;
 }
 
+/** The router's error body on a terminal `error` frame. */
+interface RouterErrorBody {
+  code?: string;
+  message?: string;
+  retryable?: boolean;
+}
+
 export class SpekoTTSChunkedStream extends tts.ChunkedStream {
   label = 'speko.TTSChunkedStream';
-  readonly #speko: Speko;
-  readonly #intent: Intent;
-  readonly #sessionId: string | undefined;
-  readonly #voice?: string;
-  readonly #speed?: number;
-  readonly #instructions?: string;
-  readonly #expectedSampleRate: number;
-  readonly #constraints: PipelineConstraints | undefined;
+  readonly #options: SpekoTTSOptions;
+  readonly #sampleRate: number;
 
   constructor(args: SpekoTTSChunkedStreamArgs) {
     super(args.text, args.tts, args.connOptions, args.abortSignal);
-    this.#speko = args.speko;
-    this.#intent = args.intent;
-    this.#sessionId = args.sessionId;
-    this.#voice = args.voice;
-    this.#speed = args.speed;
-    this.#instructions = args.instructions;
-    this.#expectedSampleRate = args.expectedSampleRate;
-    this.#constraints = args.constraints;
+    this.#options = args.options;
+    this.#sampleRate = args.sampleRate;
   }
 
   protected async run(): Promise<void> {
+    const progress = { audioQueued: false };
     try {
-      await this.#synthesize();
+      await this.#synthesize(progress);
     } catch (err) {
-      // A barge-in aborts the in-flight synthesis mid-stream - that is a normal
-      // user action, not a provider fault. Returning (not throwing) prevents the
-      // framework from emitting a spurious recoverable:false TTS error that,
-      // after a few back-to-back interruptions, would exhaust the session's
-      // error budget and close the live call.
+      // A barge-in aborts the in-flight synthesis: a normal user action, not a
+      // provider fault, so return instead of surfacing an error.
       if (this.abortSignal?.aborted || isAbortError(err)) {
         log().info('[SpekoTTS] synthesize:aborted (barge-in)');
         return;
       }
-      // Otherwise hand the framework a classified APIError so its maxRetry loop
-      // runs: transient faults (5xx/429/empty-audio/connection-drop) retry, and
-      // only a genuinely permanent fault surfaces recoverable:false. A bare
-      // Error here would skip retries and close the session on the first blip.
-      throw toFrameworkApiError(err);
+      const error = toFrameworkApiError(err);
+      // A retry synthesizes the sentence from its start: once some of it has
+      // played, retrying would say it twice.
+      if (progress.audioQueued && error.retryable) {
+        throw new APIError(`${error.message} (after audio started; not retried)`, { retryable: false });
+      }
+      throw error;
     }
   }
 
-  async #synthesize(): Promise<void> {
-    // Diagnostic logging is intentionally verbose around the synthesize
-    // boundary because the LiveKit Agents framework emits "TTS stream
-    // stalled after producing audio, forcing close" with zero context
-    // about which sentence stalled or what content-type came back. With
-    // these logs we can grep the worker container for `[SpekoTTS]` and
-    // see the full timeline per turn.
+  async #synthesize(progress: { audioQueued: boolean }): Promise<void> {
     const logger = log();
-    const requestId = crypto.randomUUID();
+    const requestId = globalThis.crypto.randomUUID();
     const t0 = Date.now();
+    const { routerUrl, apiKey, language, routing, voice, providerOptions, sessionId } = this.#options;
+    const sampleRate = this.#sampleRate;
     logger.info(
-      {
-        requestId,
-        textLength: this.inputText.length,
-        textPreview: this.inputText.slice(0, 80),
-        voice: this.#voice,
-        language: this.#intent.language,
-        optimizeFor: this.#intent.optimizeFor,
-        constraints: this.#constraints,
-        expectedSampleRate: this.#expectedSampleRate,
-      },
+      { requestId, sessionId, textLength: this.inputText.length, voice, language, sampleRate },
       '[SpekoTTS] synthesize:start',
     );
 
-    let streamed: SynthesizeStreamResult;
-    try {
-      streamed = await this.#speko.synthesizeStream(
-        this.inputText,
-        {
-          language: this.#intent.language,
-          ...(this.#intent.region !== undefined && { region: this.#intent.region }),
-          ...(this.#intent.optimizeFor !== undefined && {
-            optimizeFor: this.#intent.optimizeFor,
-          }),
-          ...(this.#voice !== undefined && { voice: this.#voice }),
-          ...(this.#sessionId !== undefined && { sessionId: this.#sessionId }),
-          ...(this.#speed !== undefined && { speed: this.#speed }),
-          ...(this.#instructions !== undefined && { instructions: this.#instructions }),
-          ...(this.#constraints !== undefined && { constraints: this.#constraints }),
-          // Voice agents speak LLM output, so always request spoken-form
-          // normalization (markdown/number scrub) - the deterministic safety net
-          // beneath the voice directive. Server kill-switch: SPEKO_SPOKEN_FORM_ENABLED=false.
-          spokenForm: true,
-        },
-        this.abortSignal,
-      );
-    } catch (err) {
-      // Let the run() wrapper swallow a barge-in abort silently - logging it as
-      // an error would be misleading noise (a normal interruption, not a fault).
-      if (!this.abortSignal?.aborted && !isAbortError(err)) {
-        logger.error(
-          {
-            requestId,
-            elapsedMs: Date.now() - t0,
-            error: err instanceof Error ? err.message : String(err),
-          },
-          '[SpekoTTS] synthesize:error',
-        );
+    const createWebSocket = this.#options.createWebSocket ?? defaultCreateWebSocket;
+    const ws = createWebSocket(routerWsUrl(routerUrl, '/v1/tts/stream'), {
+      Authorization: `Bearer ${apiKey}`,
+      'User-Agent': USER_AGENT,
+      // Required on the upgrade; one session per sentence, so one key each.
+      'Idempotency-Key': requestId,
+    });
+    ws.binaryType = 'arraybuffer';
+
+    // 20 ms frames; one is held back so the last can be marked `final`.
+    const bstream = new AudioByteStream(sampleRate, NUM_CHANNELS, Math.round(sampleRate / 50));
+    let held: AudioFrame | undefined;
+    let frameCount = 0;
+    const queueFrames = (frames: AudioFrame[]) => {
+      for (const frame of frames) {
+        if (held !== undefined) this.queue.put({ requestId, segmentId: requestId, frame: held, final: false });
+        held = frame;
+        frameCount += 1;
+        progress.audioQueued = true;
       }
-      throw err;
-    }
-
-    const t1 = Date.now();
-    // Branch and rate-detect off the SAME resolved format string so the two can
-    // never disagree about what arrived.
-    const audioFormat = resolveResponseAudioFormat(streamed);
-    if (audioFormat.toLowerCase().startsWith('audio/pcm')) {
-      await this.#streamPcmResult(streamed, audioFormat, requestId, t0, t1);
-      return;
-    }
-
-    const chunks: Uint8Array[] = [];
-    for await (const chunk of streamed) chunks.push(chunk);
-    const result: SynthesizeResult = {
-      audio: concatChunks(chunks),
-      contentType: streamed.contentType,
-      provider: streamed.provider,
-      model: streamed.model,
-      failoverCount: streamed.failoverCount,
-      scoresRunId: streamed.scoresRunId,
     };
-    logger.info(
-      {
-        requestId,
-        elapsedMs: t1 - t0,
-        contentType: result.contentType,
-        audioBytes: result.audio.byteLength,
-        provider: result.provider,
-      },
-      '[SpekoTTS] synthesize:response',
-    );
+    let route: unknown;
 
-    const { pcm, sampleRate, channels } = decodeSynthesisResult(result, audioFormat);
-
-    // Frame at the rate the bytes are actually in, then normalize to the rate
-    // this instance advertises. Historically a difference threw here, which
-    // aborted the utterance for every 48 kHz (Hume, Gradium) or 16 kHz (Polly)
-    // route and for any invisible failover onto one.
-    const samplesPerFrame = Math.round(sampleRate / 50);
-    const bstream = new AudioByteStream(sampleRate, channels, samplesPerFrame);
-    const decoded = [...bstream.write(pcm), ...bstream.flush()];
-    const normalizer = createSampleRateNormalizer(sampleRate, this.#expectedSampleRate, channels);
-    let frames: AudioFrame[];
-    try {
-      if (normalizer.resampling) {
-        logger.info(
-          {
-            requestId,
-            responseSampleRate: sampleRate,
-            declaredSampleRate: this.#expectedSampleRate,
-            provider: result.provider,
-          },
-          '[SpekoTTS] synthesize:resampling',
-        );
-      }
-      frames = [...decoded.flatMap((frame) => normalizer.push(frame)), ...normalizer.flush()];
-    } finally {
-      normalizer.close();
-    }
-
-    if (frames.length === 0) {
-      logger.error({ requestId }, '[SpekoTTS] synthesize:empty-frames');
-      // Empty audio is a transient provider glitch - retryable so the framework
-      // re-requests (and the router can fail over) instead of closing the call.
-      throw new APIError('SpekoTTS: provider returned empty audio', { retryable: true });
-    }
-
-    logger.info(
-      {
-        requestId,
-        frameCount: frames.length,
-        sampleRate: this.#expectedSampleRate,
-        responseSampleRate: sampleRate,
-        channels,
-        pcmBytes: pcm.byteLength,
-        durationMs: Math.round((pcm.byteLength / 2 / sampleRate) * 1000),
-        decodeMs: Date.now() - t1,
-      },
-      '[SpekoTTS] synthesize:frames-ready',
-    );
-
-    this.#pushFrames(frames, requestId);
-
-    logger.info({ requestId, totalElapsedMs: Date.now() - t0 }, '[SpekoTTS] synthesize:done');
-  }
-
-  async #streamPcmResult(
-    streamed: SynthesizeStreamResult,
-    audioFormat: string,
-    requestId: string,
-    startedAt: number,
-    responseAt: number,
-  ): Promise<void> {
-    const logger = log();
-    const responseSampleRate = pcmSampleRateFromContentType(
-      audioFormat.toLowerCase(),
-      this.#expectedSampleRate,
-    );
-    // Frame the bytes at the rate they are actually in, then normalize to the
-    // rate this instance advertises. A difference used to abort the utterance,
-    // which killed every 48 kHz (Hume, Gradium) and 16 kHz (Polly) route.
-    const normalizer = createSampleRateNormalizer(
-      responseSampleRate,
-      this.#expectedSampleRate,
-      NUM_CHANNELS,
-    );
-    if (normalizer.resampling) {
-      logger.info(
-        {
-          requestId,
-          responseSampleRate,
-          declaredSampleRate: this.#expectedSampleRate,
-          provider: streamed.provider,
-        },
-        '[SpekoTTS] synthesize:resampling (streaming)',
-      );
-    }
-
-    const samplesPerFrame = Math.round(responseSampleRate / 50);
-    const bstream = new AudioByteStream(responseSampleRate, NUM_CHANNELS, samplesPerFrame);
-    // Providers (Cartesia, EL) emit 4-5x faster than realtime, so pushing every
-    // frame the instant it arrives floods the playout pipeline with seconds of
-    // audio ahead - which keeps draining after a barge-in (server yields in ~70ms
-    // but the buffered audio plays on). Pace the push to stay at most
-    // LOOKAHEAD_MS ahead of realtime so a barge-in has ~nothing to drain.
-    // Starvation-safe: we only ever DELAY when ahead, never when behind, so TTFB
-    // and under-realtime providers are unaffected.
-    const LOOKAHEAD_MS = 150;
-    let pending: AudioFrame | undefined;
-    let pushed = 0;
-    let bytes = 0;
-    // Playout time already queued. Accumulated from each frame's real duration
-    // rather than `pushed * 20ms` because a resampled frame is not necessarily
-    // 20ms long; at equal rates the two are identical.
-    let queuedMs = 0;
-    let firstFrameMs: number | undefined;
-    const playoutStart = Date.now();
-    const flush = async (final: boolean) => {
-      const frame = pending;
-      if (!frame) return;
-      // How far the queued audio's playout runs ahead of realtime.
-      const aheadMs = queuedMs - (Date.now() - playoutStart);
-      if (aheadMs > LOOKAHEAD_MS) {
-        await new Promise((resolve) => setTimeout(resolve, aheadMs - LOOKAHEAD_MS));
-      }
-      this.queue.put({
-        requestId,
-        segmentId: requestId,
-        frame,
-        final,
-      });
-      pending = undefined;
-      pushed += 1;
-      queuedMs += (frame.samplesPerChannel / frame.sampleRate) * 1000;
-      firstFrameMs ??= Date.now() - startedAt;
-    };
-    // One frame is always held back so the last one can be marked `final`.
-    const offer = async (frame: AudioFrame) => {
-      await flush(false);
-      pending = frame;
-    };
-
-    try {
-      for await (const chunk of streamed) {
-        bytes += chunk.byteLength;
-        for (const frame of bstream.write(chunk)) {
-          for (const out of normalizer.push(frame)) await offer(out);
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const abortSignal = this.abortSignal;
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(openTimer);
+        abortSignal?.removeEventListener('abort', onAbort);
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        try {
+          ws.close();
+        } catch {
+          // ignore
         }
-      }
-      for (const frame of bstream.flush()) {
-        for (const out of normalizer.push(frame)) await offer(out);
-      }
-      for (const out of normalizer.flush()) await offer(out);
-      await flush(true);
-    } finally {
-      normalizer.close();
-    }
-
-    if (pushed === 0) {
-      logger.error({ requestId, responseSampleRate, bytes }, '[SpekoTTS] synthesize:empty-frames');
-      // Empty audio is a transient provider glitch - retryable so the framework
-      // re-requests (and the router can fail over) instead of closing the call.
-      // Also reachable when a very short utterance is entirely swallowed by the
-      // resampler's warm-up; from the caller's seat that is the same outage.
-      throw new APIError(
-        `SpekoTTS: provider returned empty audio (responseRate=${responseSampleRate}, ` +
-          `declaredRate=${this.#expectedSampleRate}, bytes=${bytes})`,
-        { retryable: true },
+        if (err) reject(err);
+        else resolve();
+      };
+      const onAbort = () => {
+        try {
+          if (ws.readyState === WS_OPEN) ws.send(JSON.stringify({ type: 'input.cancel' }));
+        } catch {
+          // ignore
+        }
+        finish(new DOMException('SpekoTTS synthesis aborted', 'AbortError'));
+      };
+      const openTimer = setTimeout(
+        () =>
+          finish(
+            new APIConnectionError({
+              message: `SpekoTTS: the router socket did not open within ${OPEN_TIMEOUT_MS}ms`,
+            }),
+          ),
+        OPEN_TIMEOUT_MS,
       );
+      unrefTimer(openTimer);
+      if (abortSignal?.aborted) {
+        onAbort();
+        return;
+      }
+      abortSignal?.addEventListener('abort', onAbort, { once: true });
+
+      ws.onopen = () => {
+        clearTimeout(openTimer);
+        ws.send(
+          JSON.stringify({
+            type: 'session.configure',
+            audio: { encoding: 'pcm_s16le', sample_rate_hz: sampleRate, channels: NUM_CHANNELS },
+            language,
+            ...(routing !== undefined && { routing: routingWire(routing) }),
+            ...(voice !== undefined && { voice }),
+            ...(providerOptions !== undefined && { options: { provider_options: providerOptions } }),
+          }),
+        );
+      };
+
+      ws.onmessage = (evt: MessageEvent) => {
+        const data: unknown = evt.data;
+        if (typeof data !== 'string') {
+          if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) queueFrames(bstream.write(data));
+          return;
+        }
+        let frame: Record<string, unknown>;
+        try {
+          frame = JSON.parse(data) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        switch (frame['type']) {
+          case 'session.ready': {
+            route = frame['route'];
+            const audio = frame['audio'] as { encoding?: string; sample_rate_hz?: number; channels?: number } | undefined;
+            // A server that reports the format must report the one asked for.
+            if (
+              audio !== undefined &&
+              (audio.encoding !== 'pcm_s16le' || audio.sample_rate_hz !== sampleRate || audio.channels !== NUM_CHANNELS)
+            ) {
+              finish(
+                new APIError(`SpekoTTS: the router would send ${JSON.stringify(audio)}, not the requested format`, {
+                  retryable: false,
+                }),
+              );
+              return;
+            }
+            ws.send(JSON.stringify({ type: 'input.append', text: this.inputText }));
+            ws.send(JSON.stringify({ type: 'input.commit' }));
+            // The router finishes the utterance, then ends with session.closed.
+            ws.send(JSON.stringify({ type: 'session.close' }));
+            return;
+          }
+          case 'session.closed':
+            queueFrames(bstream.flush());
+            finish();
+            return;
+          case 'error': {
+            const body = (frame['error'] ?? {}) as RouterErrorBody;
+            const message = `SpekoTTS: router error ${body.code ?? 'unknown'}: ${body.message ?? 'no message'}`;
+            finish(new APIError(message, { retryable: body.retryable ?? true }));
+            return;
+          }
+          default:
+            // utterance.started/timings/done and usage.updated: informational.
+            return;
+        }
+      };
+
+      ws.onerror = () => finish(new APIConnectionError({ message: 'SpekoTTS: router socket error' }));
+
+      ws.onclose = (evt: CloseEvent) => {
+        if (PERMANENT_WS_CLOSE_CODES.has(evt.code)) {
+          finish(new APIError(`SpekoTTS: router socket closed (code ${evt.code})`, { retryable: false }));
+          return;
+        }
+        finish(
+          new APIConnectionError({
+            message: `SpekoTTS: router socket closed before session.closed (code ${evt.code})`,
+          }),
+        );
+      };
+    });
+
+    if (held === undefined) {
+      logger.error({ requestId }, '[SpekoTTS] synthesize:empty-frames');
+      // Empty audio is a transient provider glitch: retryable, so the framework
+      // re-requests (and auto routing can pick another provider).
+      throw new APIError('SpekoTTS: the router returned empty audio', { retryable: true });
     }
+    this.queue.put({ requestId, segmentId: requestId, frame: held, final: true });
 
     logger.info(
-      {
-        requestId,
-        responseMs: responseAt - startedAt,
-        firstFrameMs,
-        totalElapsedMs: Date.now() - startedAt,
-        frameCount: pushed,
-        pcmBytes: bytes,
-        sampleRate: this.#expectedSampleRate,
-        responseSampleRate,
-        provider: streamed.provider,
-      },
-      '[SpekoTTS] synthesize:streamed-pcm-done',
+      { requestId, sessionId, elapsedMs: Date.now() - t0, frameCount, route },
+      '[SpekoTTS] synthesize:done',
     );
   }
-
-  #pushFrames(frames: AudioFrame[], requestId: string): void {
-    const logger = log();
-    const t0 = Date.now();
-    let pushed = 0;
-    let pending: AudioFrame | undefined;
-    const flush = (final: boolean) => {
-      if (!pending) return;
-      this.queue.put({
-        requestId,
-        segmentId: requestId,
-        frame: pending,
-        final,
-      });
-      pending = undefined;
-      pushed += 1;
-    };
-
-    for (const frame of frames) {
-      flush(false);
-      pending = frame;
-    }
-    flush(true);
-
-    logger.info(
-      {
-        requestId,
-        pushedCount: pushed,
-        expectedCount: frames.length,
-        pushMs: Date.now() - t0,
-      },
-      '[SpekoTTS] pushFrames:done',
-    );
-  }
-}
-
-function concatChunks(chunks: readonly Uint8Array[]): Uint8Array {
-  const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out;
-}
-
-/**
- * Decode a `SynthesizeResult` into raw PCM + sample rate + channel count.
- * Branches on `contentType`:
- *
- * - `audio/pcm;rate=NNNN` -> raw payload, rate parsed from MIME parameters.
- *   Cartesia's contract is mono, so channels is pinned to {@link NUM_CHANNELS}.
- * - `audio/wav` / `audio/x-wav` -> WAV header stripped via `parseWav`. The
- *   embedded channel count is validated - v1 only handles mono, and a stereo
- *   response would otherwise be fed to a mono `AudioByteStream` and played at
- *   half speed with L/R mixed.
- * - `audio/mpeg` or anything else -> throws, documented v1 limitation.
- *
- * The returned `sampleRate` is whatever the response declares; the caller is
- * responsible for normalizing it to the rate the TTS advertises.
- *
- * @param audioFormat Optional override for the format string to branch on,
- *   normally the response's `X-Speko-Audio-Format`. Defaults to
- *   `result.contentType`.
- *
- * Exported for unit testing.
- */
-export function decodeSynthesisResult(
-  result: SynthesizeResult,
-  audioFormat?: string,
-): {
-  pcm: Uint8Array;
-  sampleRate: number;
-  channels: number;
-} {
-  const format = audioFormat ?? result.contentType;
-  const contentType = format.toLowerCase();
-
-  if (contentType.startsWith('audio/pcm')) {
-    return {
-      pcm: result.audio,
-      sampleRate: pcmSampleRateFromContentType(contentType, DEFAULT_SAMPLE_RATE),
-      channels: NUM_CHANNELS,
-    };
-  }
-
-  if (contentType.startsWith('audio/wav') || contentType.startsWith('audio/x-wav')) {
-    const { pcm, sampleRate, channels } = parseWav(result.audio);
-    if (channels !== NUM_CHANNELS) {
-      throw new SpekoAdapterError(
-        `SpekoTTS: WAV response has ${channels} channels but the adapter is ` +
-          `configured for ${NUM_CHANNELS}. Configure the Speko router to return ` +
-          `mono audio, or pin a mono-only provider.`,
-        'UNSUPPORTED_CHANNELS',
-      );
-    }
-    return { pcm, sampleRate, channels };
-  }
-
-  if (contentType.startsWith('audio/mpeg')) {
-    throw new SpekoAdapterError(
-      `SpekoTTS: received ${format} from provider "${result.provider}". ` +
-        'v1 only supports raw PCM (`audio/pcm;rate=NNNN`) and WAV (`audio/wav`). ' +
-        'Configure your Speko routing intent so Cartesia is preferred, or pin the ' +
-        'TTS provider explicitly.',
-      'UNSUPPORTED_CONTENT_TYPE',
-    );
-  }
-
-  throw new SpekoAdapterError(
-    `SpekoTTS: unsupported content type "${format}" from provider ` +
-      `"${result.provider}". Expected audio/pcm, audio/wav, or (in future) audio/mpeg.`,
-    'UNSUPPORTED_CONTENT_TYPE',
-  );
 }

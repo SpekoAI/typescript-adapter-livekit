@@ -1,7 +1,7 @@
 {
   "name": "@spekoai/adapter-livekit",
-  "version": "0.1.5",
-  "description": "LiveKit adapter for Speko - run STT/LLM/TTS routing inside a LiveKit agent worker",
+  "version": "1.0.0",
+  "description": "LiveKit adapter for Speko - run STT, LLM and TTS through the Speko router inside a LiveKit agent worker",
   "license": "MIT",
   "author": "Speko",
   "homepage": "https://github.com/SpekoAI/typescript-adapter-livekit#readme",
@@ -40,13 +40,19 @@
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "sideEffects": false,
+  "scripts": {
+    "build": "tsc -p tsconfig.publish.json",
+    "typecheck": "tsc -p tsconfig.test.json",
+    "test": "vitest run"
+  },
   "files": [
     "dist",
     "src",
     "!src/**/*.spec.ts",
     "README.md",
     "LICENSE",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "MIGRATION.md"
   ],
   "exports": {
     "./package.json": "./package.json",
@@ -59,7 +65,11 @@
   },
   "publishConfig": {
     "access": "public",
-    "registry": "https://registry.npmjs.org/"
+    "registry": "https://registry.npmjs.org/",
+    "provenance": true
+  },
+  "engines": {
+    "node": ">=22"
   },
   "dependencies": {
     "tslib": "^2.3.0"
@@ -67,12 +77,14 @@
   "peerDependencies": {
     "@livekit/agents": "^1.2.0",
     "@livekit/rtc-node": "^0.13.0",
-    "@spekoai/sdk": "workspace:>=0.4.3 <0.6.0"
+    "@spekoai/sdk": "^1.0.0"
   },
   "devDependencies": {
     "@livekit/agents": "^1.5.0",
     "@livekit/rtc-node": "^0.13.30",
     "@types/node": "^25",
-    "typescript": "~6.0.3"
+    "typescript": "~6.0.3",
+    "vite": "^7",
+    "vitest": "^4"
   }
 }

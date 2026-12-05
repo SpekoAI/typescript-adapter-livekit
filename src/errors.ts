@@ -51,6 +51,8 @@ const RETRYABLE_FAULT_CODES = new Set([
   'SERVER_ERROR', // 5xx upstream.
   'UPSTREAM_ERROR', // router-reported upstream provider fault.
   'WS_ERROR', // transient socket fault.
+  'STREAM_TRUNCATED', // the SDK saw a response stream end without its terminal event.
+  'STREAM_MALFORMED', // a garbled stream frame - re-issue the turn.
 ]);
 
 // Deterministic faults that retrying cannot fix - fail fast and deliberately.
@@ -198,6 +200,17 @@ function faultBody(code: string | undefined, status: number | undefined): object
   };
 }
 
+/** The router's `retryable` verdict on a SpekoApiError, read structurally. */
+function routerRetryableFlag(err: unknown): boolean | undefined {
+  if (typeof err !== 'object' || err === null) return undefined;
+  const name = readString(err, 'name');
+  if (name !== 'SpekoApiError' && name !== 'SpekoAuthError' && name !== 'SpekoRateLimitError') {
+    return undefined;
+  }
+  const retryable = (err as { retryable?: unknown }).retryable;
+  return typeof retryable === 'boolean' ? retryable : undefined;
+}
+
 /**
  * Translate ANY provider / SDK / network error into the framework's `APIError`
  * so the STT/LLM/TTS retry loop engages.
@@ -244,6 +257,15 @@ export function toFrameworkApiError(err: unknown): APIError {
   const status = httpStatus(chain);
   const message = withFaultContext(err instanceof Error ? err.message : String(err), code, status);
   const body = faultBody(code, status);
+
+  // The router says in each error whether a retry can help (`retryable` in its
+  // error envelope, kept on SpekoApiError). Its word beats any guess below.
+  const routerRetryable = routerRetryableFlag(err);
+  if (routerRetryable !== undefined) {
+    return status !== undefined
+      ? new APIStatusError({ message, options: { statusCode: status, retryable: routerRetryable, body } })
+      : new APIError(message, { retryable: routerRetryable, body });
+  }
 
   if (isTimeout(chain)) {
     return new APITimeoutError({ message, options: { retryable: true } });

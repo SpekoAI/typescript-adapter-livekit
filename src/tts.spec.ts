@@ -1,230 +1,244 @@
-import { initializeLogger } from '@livekit/agents';
-import { AudioFrame } from '@livekit/rtc-node';
-import type { Speko, SynthesizeResult, SynthesizeStreamResult } from '@spekoai/sdk';
+import { APIError, initializeLogger } from '@livekit/agents';
+import type { AudioFrame } from '@livekit/rtc-node';
 import { describe, expect, it } from 'vitest';
-import { framesToWav } from './audio.js';
-import { decodeSynthesisResult, SpekoTTS } from './tts.js';
+import type { WebSocketFactory } from './socket.js';
+import { SpekoTTS, type SpekoTTSOptions } from './tts.js';
+import { USER_AGENT } from './version.js';
 
 initializeLogger({ pretty: false, level: 'silent' });
 
-function makeResult(
-  overrides: Partial<SynthesizeResult> & Pick<SynthesizeResult, 'audio' | 'contentType'>,
-): SynthesizeResult {
-  return {
-    provider: 'cartesia',
-    model: 'sonic-3',
-    failoverCount: 0,
-    scoresRunId: null,
-    ...overrides,
-  };
-}
+const ROUTER = 'https://router.example.test';
 
 /** Silent 16-bit mono PCM of the requested duration at the requested rate. */
 function silentPcm(sampleRate: number, durationMs: number): Uint8Array {
-  const samples = Math.round((sampleRate * durationMs) / 1000);
-  return new Uint8Array(samples * 2);
+  return new Uint8Array(Math.round((sampleRate * durationMs) / 1000) * 2);
+}
+
+interface FakeSocket {
+  url: string;
+  headers: Record<string, string>;
+  readyState: number;
+  binaryType: string;
+  sent: Record<string, unknown>[];
+  send(data: string): void;
+  close(): void;
+  onopen: (() => void) | null;
+  onmessage: ((ev: { data: unknown }) => void) | null;
+  onerror: (() => void) | null;
+  onclose: ((ev: { code: number }) => void) | null;
+  deliver(frame: object): void;
+  audio(bytes: Uint8Array): void;
 }
 
 /**
- * A `Speko` whose `synthesizeStream` replays one canned response. `audioFormat`
- * stands in for the `X-Speko-Audio-Format` header a newer SDK would surface.
+ * A router that answers like /v1/tts/stream: opens, then runs `onSend` on each
+ * client frame. The default answers configure with session.ready and
+ * session.close with the given audio chunks and session.closed.
  */
-function fakeSpeko(response: {
-  contentType: string;
-  audio: Uint8Array;
-  audioFormat?: string;
-  provider?: string;
-  chunkBytes?: number;
-}): Speko {
-  const { audio, chunkBytes = 4096 } = response;
-  const streamed = {
-    contentType: response.contentType,
-    ...(response.audioFormat !== undefined && { audioFormat: response.audioFormat }),
-    provider: response.provider ?? 'cartesia',
-    model: 'sonic-3',
-    failoverCount: 0,
-    scoresRunId: null,
-    async *[Symbol.asyncIterator]() {
-      for (let offset = 0; offset < audio.byteLength; offset += chunkBytes) {
-        yield audio.subarray(offset, Math.min(offset + chunkBytes, audio.byteLength));
+function fakeRouter(script: (ws: FakeSocket, frame: Record<string, unknown>) => void) {
+  const sockets: FakeSocket[] = [];
+  const createWebSocket: WebSocketFactory = (url, headers) => {
+    const ws: FakeSocket = {
+      url,
+      headers,
+      readyState: 0,
+      binaryType: 'blob',
+      sent: [],
+      send(data) {
+        const frame = JSON.parse(data) as Record<string, unknown>;
+        ws.sent.push(frame);
+        script(ws, frame);
+      },
+      close() {},
+      onopen: null,
+      onmessage: null,
+      onerror: null,
+      onclose: null,
+      deliver(frame) {
+        ws.onmessage?.({ data: JSON.stringify(frame) });
+      },
+      audio(bytes) {
+        ws.onmessage?.({ data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) });
+      },
+    };
+    sockets.push(ws);
+    setTimeout(() => {
+      ws.readyState = 1;
+      ws.onopen?.();
+    }, 0);
+    return ws as unknown as WebSocket;
+  };
+  return { sockets, createWebSocket };
+}
+
+function speaking(chunks: Uint8Array[], ready: object = {}) {
+  return (ws: FakeSocket, frame: Record<string, unknown>) => {
+    if (frame['type'] === 'session.configure') {
+      ws.deliver({ type: 'session.ready', request_id: 'req_1', route: { provider: 'cartesia', model: 'sonic-3' }, ...ready });
+    }
+    if (frame['type'] === 'session.close') {
+      ws.deliver({ type: 'utterance.started', sequence: 1 });
+      for (const chunk of chunks) ws.audio(chunk);
+      ws.deliver({ type: 'utterance.done', sequence: 1 });
+      ws.deliver({ type: 'session.closed', usage: { characters: 11 } });
+    }
+  };
+}
+
+function makeTts(createWebSocket: WebSocketFactory, extra: Partial<SpekoTTSOptions> = {}) {
+  return new SpekoTTS({ routerUrl: ROUTER, apiKey: 'sk_test', language: 'en', createWebSocket, ...extra });
+}
+
+async function collect(tts: SpekoTTS, text = 'hello there') {
+  const out: { frame: AudioFrame; final: boolean }[] = [];
+  for await (const audio of tts.synthesize(text)) out.push({ frame: audio.frame, final: audio.final });
+  return out;
+}
+
+/** The error the framework surfaces for a failed synthesis. */
+async function failure(tts: SpekoTTS): Promise<unknown> {
+  const emitted: unknown[] = [];
+  tts.on('error', (event: { error: unknown }) => emitted.push(event.error));
+  const stream = tts.synthesize('hi', { maxRetry: 0, retryIntervalMs: 0, timeoutMs: 1000 });
+  try {
+    for await (const _ of stream) void _;
+  } catch {
+    // The framework may also rethrow the run error to the reader.
+  }
+  return emitted[0];
+}
+
+describe('SpekoTTS', () => {
+  it('opens /v1/tts/stream with auth, the adapter User-Agent and an Idempotency-Key per sentence', async () => {
+    const { sockets, createWebSocket } = fakeRouter(speaking([silentPcm(24_000, 20)]));
+    const tts = makeTts(createWebSocket);
+    await collect(tts);
+    await collect(tts);
+
+    expect(sockets).toHaveLength(2);
+    expect(sockets[0]!.url).toBe('wss://router.example.test/v1/tts/stream');
+    expect(sockets[0]!.headers['Authorization']).toBe('Bearer sk_test');
+    expect(sockets[0]!.headers['User-Agent']).toBe(USER_AGENT);
+    expect(sockets[0]!.headers['Idempotency-Key']).toMatch(/^[0-9a-f-]{36}$/);
+    expect(sockets[0]!.headers['Idempotency-Key']).not.toBe(sockets[1]!.headers['Idempotency-Key']);
+  });
+
+  it('configures pcm_s16le mono at the rate, language, arm-only routing, voice and provider options; text only after ready', async () => {
+    const { sockets, createWebSocket } = fakeRouter(speaking([silentPcm(16_000, 20)]));
+    await collect(
+      makeTts(createWebSocket, {
+        language: 'es-MX',
+        sampleRate: 16_000,
+        routing: { mode: 'explicit', provider: 'cartesia', model: 'sonic-3', objective: 'cost' } as never,
+        voice: 'v1',
+        providerOptions: { cartesia: { speed: 1.1 } },
+      }),
+      'hola',
+    );
+
+    expect(sockets[0]!.sent).toEqual([
+      {
+        type: 'session.configure',
+        audio: { encoding: 'pcm_s16le', sample_rate_hz: 16_000, channels: 1 },
+        language: 'es-MX',
+        routing: { mode: 'explicit', provider: 'cartesia', model: 'sonic-3' },
+        voice: 'v1',
+        options: { provider_options: { cartesia: { speed: 1.1 } } },
+      },
+      { type: 'input.append', text: 'hola' },
+      { type: 'input.commit' },
+      { type: 'session.close' },
+    ]);
+  });
+
+  it('omits routing, voice and options when they are not set', async () => {
+    const { sockets, createWebSocket } = fakeRouter(speaking([silentPcm(24_000, 20)]));
+    await collect(makeTts(createWebSocket));
+    const configure = sockets[0]!.sent[0]!;
+    expect(configure).not.toHaveProperty('routing');
+    expect(configure).not.toHaveProperty('voice');
+    expect(configure).not.toHaveProperty('options');
+  });
+
+  it('queues 20 ms frames across audio chunks as they arrive and marks only the last final', async () => {
+    // 200 ms at 48 kHz in uneven chunks that split frames.
+    const pcm = silentPcm(48_000, 200);
+    const chunks = [pcm.subarray(0, 1000), pcm.subarray(1000, 9000), pcm.subarray(9000)];
+    const { createWebSocket } = fakeRouter(speaking(chunks));
+    const frames = await collect(makeTts(createWebSocket, { sampleRate: 48_000 }));
+
+    expect(frames).toHaveLength(10);
+    expect(frames.every(({ frame }) => frame.sampleRate === 48_000 && frame.samplesPerChannel === 960)).toBe(true);
+    expect(frames.map(({ final }) => final)).toEqual([...Array(9).fill(false), true]);
+  });
+
+  it('refuses a session.ready that reports another audio format', async () => {
+    const { createWebSocket } = fakeRouter(
+      speaking([silentPcm(24_000, 20)], { audio: { encoding: 'pcm_s16le', sample_rate_hz: 16_000, channels: 1 } }),
+    );
+    const err = await failure(makeTts(createWebSocket));
+    expect(err).toBeInstanceOf(APIError);
+    expect((err as APIError).retryable).toBe(false);
+  });
+
+  it("follows the router's retryable verdict on an error frame", async () => {
+    for (const retryable of [true, false]) {
+      const { createWebSocket } = fakeRouter((ws, frame) => {
+        if (frame['type'] === 'session.configure') {
+          ws.deliver({ type: 'error', error: { code: 'no_route', message: 'none', retryable } });
+        }
+      });
+      const err = await failure(makeTts(createWebSocket));
+      expect(err).toBeInstanceOf(APIError);
+      expect((err as APIError).retryable).toBe(retryable);
+      expect((err as APIError).message).toMatch(/no_route/);
+    }
+  });
+
+  it('does not retry a failure once audio has been queued', async () => {
+    const { createWebSocket } = fakeRouter((ws, frame) => {
+      if (frame['type'] === 'session.configure') ws.deliver({ type: 'session.ready', request_id: 'r', route: {} });
+      if (frame['type'] === 'session.close') {
+        ws.audio(silentPcm(24_000, 100));
+        ws.onclose?.({ code: 1006 });
       }
-    },
-  } as unknown as SynthesizeStreamResult;
-
-  return {
-    synthesizeStream: async () => streamed,
-  } as unknown as Speko;
-}
-
-async function synthesizeFrames(speko: Speko, sampleRate?: number): Promise<AudioFrame[]> {
-  const tts = new SpekoTTS({
-    speko,
-    intent: { language: 'en' },
-    ...(sampleRate !== undefined && { sampleRate }),
-  });
-  const frames: AudioFrame[] = [];
-  for await (const audio of tts.synthesize('hello there')) frames.push(audio.frame);
-  return frames;
-}
-
-function totalSamples(frames: readonly AudioFrame[]): number {
-  return frames.reduce((sum, frame) => sum + frame.samplesPerChannel, 0);
-}
-
-function distinctRates(frames: readonly AudioFrame[]): number[] {
-  return [...new Set(frames.map((frame) => frame.sampleRate))];
-}
-
-describe('decodeSynthesisResult', () => {
-  it('passes through raw PCM and reads the sample rate from the MIME type', () => {
-    const pcm = new Uint8Array([1, 2, 3, 4, 5, 6]);
-    const {
-      pcm: out,
-      sampleRate,
-      channels,
-    } = decodeSynthesisResult(makeResult({ audio: pcm, contentType: 'audio/pcm;rate=24000' }));
-    expect(out).toBe(pcm);
-    expect(sampleRate).toBe(24000);
-    expect(channels).toBe(1);
+    });
+    const err = await failure(makeTts(createWebSocket));
+    expect((err as APIError).retryable).toBe(false);
   });
 
-  it('decodes a WAV payload and surfaces the embedded sample rate + channels', () => {
-    const frame = new AudioFrame(new Int16Array([10, 20, 30, 40]), 16000, 1, 4);
-    const wav = framesToWav(frame);
-    const { pcm, sampleRate, channels } = decodeSynthesisResult(
-      makeResult({ audio: wav, contentType: 'audio/wav' }),
-    );
-    expect(sampleRate).toBe(16000);
-    expect(channels).toBe(1);
-    const samples = new Int16Array(pcm.buffer, pcm.byteOffset, pcm.byteLength / 2);
-    expect(Array.from(samples)).toEqual([10, 20, 30, 40]);
+  it('a drop before any audio is retryable; a permanent close code is not', async () => {
+    for (const [code, retryable] of [
+      [1006, true],
+      [4401, false],
+    ] as const) {
+      const { createWebSocket } = fakeRouter((ws, frame) => {
+        if (frame['type'] === 'session.configure') ws.onclose?.({ code });
+      });
+      const err = await failure(makeTts(createWebSocket));
+      expect((err as APIError).retryable, String(code)).toBe(retryable);
+    }
   });
 
-  it('rejects a multi-channel WAV response with a clear error', () => {
-    const frame = new AudioFrame(new Int16Array([10, 20, 30, 40]), 16000, 1, 4);
-    const wav = framesToWav(frame);
-    new DataView(wav.buffer, wav.byteOffset).setUint16(22, 2, true);
-    expect(() =>
-      decodeSynthesisResult(
-        makeResult({ audio: wav, contentType: 'audio/wav', provider: 'weird' }),
-      ),
-    ).toThrow(/channels/);
+  it('turns empty audio into a retryable APIError', async () => {
+    const { createWebSocket } = fakeRouter(speaking([]));
+    const err = await failure(makeTts(createWebSocket));
+    expect(err).toBeInstanceOf(APIError);
+    expect((err as APIError).retryable).toBe(true);
   });
 
-  it('throws a clear error for MP3 audio in v1', () => {
-    expect(() =>
-      decodeSynthesisResult(
-        makeResult({
-          audio: new Uint8Array([0xff, 0xfb, 0x00]),
-          contentType: 'audio/mpeg',
-          provider: 'elevenlabs',
-        }),
-      ),
-    ).toThrow(/v1 only supports/);
+  it('rejects a sample rate outside 8000 to 192000 or not a whole number, and requires language, routerUrl and apiKey', () => {
+    const { createWebSocket } = fakeRouter(() => {});
+    for (const sampleRate of [7999, 192_001, 22_050.5]) {
+      expect(() => makeTts(createWebSocket, { sampleRate })).toThrow(/sampleRate/);
+    }
+    expect(() => makeTts(createWebSocket, { language: '' })).toThrow(/language is required/);
+    expect(() => makeTts(createWebSocket, { routerUrl: '' })).toThrow(/routerUrl/);
+    expect(() => makeTts(createWebSocket, { apiKey: '' })).toThrow(/apiKey/);
   });
 
-  it('throws for unknown content types', () => {
-    expect(() =>
-      decodeSynthesisResult(
-        makeResult({
-          audio: new Uint8Array([0]),
-          contentType: 'application/octet-stream',
-          provider: 'weird',
-        }),
-      ),
-    ).toThrow(/unsupported content type/);
-  });
-
-  it('branches on an explicit audioFormat override rather than contentType', () => {
-    const pcm = new Uint8Array([1, 2, 3, 4]);
-    const { sampleRate } = decodeSynthesisResult(
-      // A CDN rewrote Content-Type; X-Speko-Audio-Format still tells the truth.
-      makeResult({ audio: pcm, contentType: 'application/octet-stream' }),
-      'audio/pcm;rate=48000',
-    );
-    expect(sampleRate).toBe(48000);
-  });
-});
-
-// The gateway's CONTENT_TYPE map (apps/server/src/routes/synthesize.ts) serves
-// 48 kHz for Hume and Gradium and 16 kHz for Amazon Polly, and a failover can
-// land on one of them without the caller asking. Each of these used to abort the
-// utterance with a non-retryable sample-rate-mismatch error.
-describe('SpekoTTS sample-rate handling', () => {
-  it('resamples a 48 kHz streaming PCM response to the declared 24 kHz', async () => {
-    const frames = await synthesizeFrames(
-      fakeSpeko({
-        contentType: 'audio/pcm;rate=48000',
-        audio: silentPcm(48_000, 200),
-        provider: 'hume',
-      }),
-    );
-
-    expect(frames.length).toBeGreaterThan(0);
-    expect(distinctRates(frames)).toEqual([24_000]);
-    // Same wall-clock audio, half the samples.
-    expect(totalSamples(frames) / 24_000).toBeCloseTo(0.2, 1);
-  });
-
-  it('resamples a 16 kHz streaming PCM response (Polly) up to the declared 24 kHz', async () => {
-    const frames = await synthesizeFrames(
-      fakeSpeko({
-        contentType: 'audio/pcm;rate=16000',
-        audio: silentPcm(16_000, 200),
-        provider: 'polly',
-      }),
-    );
-
-    expect(frames.length).toBeGreaterThan(0);
-    expect(distinctRates(frames)).toEqual([24_000]);
-    expect(totalSamples(frames) / 24_000).toBeCloseTo(0.2, 1);
-  });
-
-  it('passes a matching 24 kHz response through untouched (no resampling)', async () => {
-    const frames = await synthesizeFrames(
-      fakeSpeko({ contentType: 'audio/pcm;rate=24000', audio: silentPcm(24_000, 200) }),
-    );
-
-    expect(distinctRates(frames)).toEqual([24_000]);
-    // Byte-exact: an identity normalizer must not lose or invent a sample.
-    expect(totalSamples(frames)).toBe(4800);
-  });
-
-  it('honours a caller-declared sampleRate, resampling a 24 kHz response to it', async () => {
-    const frames = await synthesizeFrames(
-      fakeSpeko({ contentType: 'audio/pcm;rate=24000', audio: silentPcm(24_000, 200) }),
-      48_000,
-    );
-
-    expect(distinctRates(frames)).toEqual([48_000]);
-    expect(totalSamples(frames) / 48_000).toBeCloseTo(0.2, 1);
-  });
-
-  it('resamples a 16 kHz WAV response on the batch path', async () => {
-    const samples = new Int16Array(16_000 / 5); // 200ms
-    const wav = framesToWav(new AudioFrame(samples, 16_000, 1, samples.length));
-    const frames = await synthesizeFrames(
-      fakeSpeko({ contentType: 'audio/wav', audio: wav, provider: 'polly' }),
-    );
-
-    expect(frames.length).toBeGreaterThan(0);
-    expect(distinctRates(frames)).toEqual([24_000]);
-    expect(totalSamples(frames) / 24_000).toBeCloseTo(0.2, 1);
-  });
-
-  it('reads the rate from X-Speko-Audio-Format when Content-Type has been rewritten', async () => {
-    const frames = await synthesizeFrames(
-      fakeSpeko({
-        // An intermediary replaced Content-Type; without reading the Speko header
-        // this response decodes as an unsupported content type and the turn dies.
-        contentType: 'application/octet-stream',
-        audioFormat: 'audio/pcm;rate=48000',
-        audio: silentPcm(48_000, 200),
-        provider: 'gradium',
-      }),
-    );
-
-    expect(distinctRates(frames)).toEqual([24_000]);
-    expect(totalSamples(frames) / 24_000).toBeCloseTo(0.2, 1);
+  it('throws on stream(): it synthesizes one sentence per session', () => {
+    const { createWebSocket } = fakeRouter(() => {});
+    expect(() => makeTts(createWebSocket).stream()).toThrow(/StreamAdapter/);
   });
 });
