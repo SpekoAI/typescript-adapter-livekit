@@ -827,7 +827,16 @@ export class SpekoSpeechStream extends stt.SpeechStream {
             if (frame['interim'] !== true && owedCommits.size > 0) answerCommit(frame['commit_id']);
             return;
           case 'session.closed':
-            if (inputFinished) {
+            if (inputFinished && owedCommits.size > 0) {
+              // Every commit is owed one final: closing first means the last
+              // transcript is lost, and the consumed audio cannot be resent.
+              this.#surfaceSessionError(
+                new Error(
+                  `Speko streaming STT session closed with ${owedCommits.size} input.commit unanswered; the last words may be lost`,
+                ),
+              );
+              settle(true);
+            } else if (inputFinished) {
               settle(true);
             } else {
               // The router ended the session while audio is still flowing.

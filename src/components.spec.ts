@@ -1,6 +1,6 @@
 import { APITimeoutError, initializeLogger, llm, stt, tts } from '@livekit/agents';
 import { AudioFrame } from '@livekit/rtc-node';
-import { type CompleteParams, type CompleteStreamEvent, type Speko, SpekoApiError } from '@spekoai/sdk';
+import { type CompleteParams, type CompleteStreamEvent, type Speko, SpekoApiError, SpekoConfigError } from '@spekoai/sdk';
 import { describe, expect, it, vi } from 'vitest';
 
 import { createSpekoComponents } from './components.js';
@@ -187,10 +187,11 @@ describe('createSpekoComponents', () => {
       expect(transcribe).toHaveBeenCalledTimes(1);
     });
 
-    it('reports a timeout as recoverable and a router refusal as unrecoverable', async () => {
+    it('reports a timeout as recoverable, and a router refusal or local misconfiguration as unrecoverable', async () => {
       for (const [error, recoverable] of [
         [new DOMException('This operation was aborted', 'AbortError'), true],
         [new SpekoApiError('no credit', 402, 'insufficient_credit', { retryable: false }), false],
+        [new SpekoConfigError('Speko: no router host'), false],
       ] as const) {
         const { stt: batchStt, transcribe } = batch(error);
         const events: { recoverable: boolean }[] = [];

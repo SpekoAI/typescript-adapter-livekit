@@ -2,7 +2,7 @@ import { APIError, initializeLogger } from '@livekit/agents';
 import type { AudioFrame } from '@livekit/rtc-node';
 import { describe, expect, it } from 'vitest';
 import type { WebSocketFactory } from './socket.js';
-import { SpekoTTS, type SpekoTTSOptions, streamSentence, ttsFailure } from './tts.js';
+import { SpekoTTS, SpekoTTSChunkedStream, type SpekoTTSOptions, streamSentence, ttsFailure } from './tts.js';
 import { USER_AGENT } from './version.js';
 
 initializeLogger({ pretty: false, level: 'silent' });
@@ -348,6 +348,24 @@ describe('SpekoTTS', () => {
     options.routerUrl = 'https://elsewhere.example.test';
     options.apiKey = 'sk_speko_other';
     await collect(tts);
+    expect(sockets[0]!.url).toBe('wss://router.example.test/v1/tts/stream');
+    expect(sockets[0]!.headers['Authorization']).toBe('Bearer sk_speko_test');
+  });
+
+  it('validates and copies the host and key of a directly built stream', async () => {
+    const { sockets, createWebSocket } = fakeRouter(speaking([silentPcm(24_000, 20)]));
+    const parent = makeTts(createWebSocket);
+    const stream = (options: SpekoTTSOptions) =>
+      new SpekoTTSChunkedStream({ text: 'hi', tts: parent, options, sampleRate: 24_000 });
+    const good: SpekoTTSOptions = { routerUrl: ROUTER, apiKey: 'sk_speko_test', language: 'en', createWebSocket };
+    expect(() => stream({ ...good, routerUrl: 'https:///relay' })).toThrow(/routerUrl must be/);
+    expect(() => stream({ ...good, apiKey: 'sk_live_x' })).toThrow(/sk_speko_/);
+    const options = { ...good };
+    const direct = stream(options);
+    options.routerUrl = 'https://elsewhere.example.test';
+    options.apiKey = 'sk_speko_other';
+    for await (const _ of direct) void _;
+    expect(sockets).toHaveLength(1);
     expect(sockets[0]!.url).toBe('wss://router.example.test/v1/tts/stream');
     expect(sockets[0]!.headers['Authorization']).toBe('Bearer sk_speko_test');
   });

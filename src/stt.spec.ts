@@ -749,32 +749,91 @@ describe('SpekoSpeechStream', () => {
     expect(errors).toHaveLength(0);
   });
 
-  it('times out the oldest owed commit even when a later one is answered and other frames keep coming', async () => {
-    process.env.SPEKO_STT_FLUSH_ENDPOINT = 'true';
-    const { sockets, createWebSocket } = scriptedFactory((ws, attempt) => {
-      const send = ws.send;
-      ws.send = (data) => {
-        send(data);
-        if (typeof data !== 'string') return;
-        const frame = JSON.parse(data) as { type?: string; commit_id?: string };
-        if (frame.type === 'session.configure') ws.deliver({ type: 'session.ready', commit_ids: true });
-        // Only the second commit is answered; deltas keep flowing.
-        if (attempt === 1 && frame.type === 'input.commit' && frame.commit_id === 'c2') {
-          ws.deliver({ type: 'transcript.final', text: 'two', commit_id: 'c2' });
-          const ticker = setInterval(() => ws.deliver({ type: 'transcript.delta', text: '...' }), 10);
-          setTimeout(() => clearInterval(ticker), 300);
-        }
-      };
-      ws.open();
+  describe('owed commit answers', () => {
+    /** A router that answers the listed commit ids (later, as a real socket would) and streams deltas. */
+    function commitRouter(answer: string[], onClose?: (ws: FakeSocket) => void) {
+      const tickers: ReturnType<typeof setInterval>[] = [];
+      const factory = scriptedFactory((ws, attempt) => {
+        const send = ws.send;
+        ws.send = (data) => {
+          send(data);
+          if (typeof data !== 'string') return;
+          const frame = JSON.parse(data) as { type?: string; commit_id?: string };
+          if (frame.type === 'session.configure') {
+            setTimeout(() => ws.deliver({ type: 'session.ready', commit_ids: true }), 0);
+            if (attempt === 1) tickers.push(setInterval(() => ws.deliver({ type: 'transcript.delta', text: '...' }), 10));
+          }
+          if (attempt === 1 && frame.type === 'input.commit' && answer.includes(frame.commit_id!)) {
+            setTimeout(() => ws.deliver({ type: 'transcript.final', text: '', commit_id: frame.commit_id }), 5);
+          }
+          if (frame.type === 'session.close') onClose?.(ws);
+        };
+        ws.open();
+      });
+      return { ...factory, stop: () => tickers.forEach(clearInterval) };
+    }
+
+    it('times out the oldest unanswered commit while a later one is answered and deltas keep coming', async () => {
+      process.env.SPEKO_STT_FLUSH_ENDPOINT = 'true';
+      const { sockets, createWebSocket, stop } = commitRouter(['c2']);
+      const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, responseTimeoutMs: 80, maxConsecutive: 5 } });
+      stream.pushFrame(speechFrame());
+      await vi.waitFor(() => expect(sockets[0]?.texts.length).toBeGreaterThanOrEqual(1), { timeout: 2000, interval: 5 });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      stream.flush();
+      stream.pushFrame(speechFrame());
+      stream.flush();
+      const t0 = Date.now();
+      // Deltas are still flowing when the deadline fires.
+      await vi.waitFor(() => expect(sockets.length).toBeGreaterThanOrEqual(2), { timeout: 400, interval: 5 });
+      expect(Date.now() - t0).toBeLessThan(400);
+      stop();
+      stream.close();
     });
-    const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, responseTimeoutMs: 80, maxConsecutive: 5 } });
-    stream.pushFrame(speechFrame());
-    await vi.waitFor(() => expect(sockets[0]?.texts.length).toBeGreaterThanOrEqual(1), { timeout: 2000, interval: 5 });
-    stream.flush();
-    stream.pushFrame(speechFrame());
-    stream.flush();
-    await vi.waitFor(() => expect(sockets.length).toBeGreaterThanOrEqual(2), { timeout: 2000, interval: 5 });
-    stream.close();
+
+    it('keeps the connection when every commit is answered', async () => {
+      process.env.SPEKO_STT_FLUSH_ENDPOINT = 'true';
+      const { sockets, createWebSocket, stop } = commitRouter(['c1', 'c2']);
+      const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, responseTimeoutMs: 80, maxConsecutive: 5 } });
+      stream.pushFrame(speechFrame());
+      await vi.waitFor(() => expect(sockets[0]?.texts.length).toBeGreaterThanOrEqual(1), { timeout: 2000, interval: 5 });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      stream.flush();
+      stream.pushFrame(speechFrame());
+      stream.flush();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(sockets).toHaveLength(1);
+      stop();
+      stream.close();
+    });
+
+    it('reports a session closed with a commit unanswered, and accepts one closed after its empty answer', async () => {
+      process.env.SPEKO_STT_FLUSH_ENDPOINT = 'true';
+      for (const answered of [false, true]) {
+        const { sockets, createWebSocket, stop } = commitRouter(answered ? ['c1'] : [], (ws) =>
+          setTimeout(() => ws.deliver({ type: 'session.closed' }), 20),
+        );
+        const sttImpl = makeStt();
+        const errors: { error: Error }[] = [];
+        sttImpl.on('error', (e) => errors.push(e));
+        const stream = makeStream(createWebSocket, {}, sttImpl);
+        const { done } = collect(stream);
+        stream.pushFrame(speechFrame());
+        await vi.waitFor(() => expect(sockets[0]?.texts.length).toBeGreaterThanOrEqual(1), { timeout: 2000, interval: 5 });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        stream.flush();
+        stream.endInput();
+        await done;
+        stop();
+        expect(sockets).toHaveLength(1);
+        if (answered) {
+          expect(errors).toHaveLength(0);
+        } else {
+          expect(errors).toHaveLength(1);
+          expect(errors[0]!.error.message).toMatch(/input.commit unanswered/);
+        }
+      }
+    });
   });
 
   it('fails a connection whose session.ready never comes, and reconnects', async () => {

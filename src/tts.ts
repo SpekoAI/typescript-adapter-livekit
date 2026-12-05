@@ -154,8 +154,12 @@ export class SpekoTTSChunkedStream extends tts.ChunkedStream {
   readonly #requestKey = globalThis.crypto.randomUUID();
 
   constructor(args: SpekoTTSChunkedStreamArgs) {
+    // Exported, so it can be built without SpekoTTS: check and copy the exact
+    // host and key this stream will send the upgrade to, before its task starts.
+    validateRouterTarget(args.options.routerUrl, args.options.apiKey, 'SpekoTTSChunkedStream');
+    const options = Object.freeze({ ...args.options });
     super(args.text, args.tts, args.connOptions, args.abortSignal);
-    this.#options = args.options;
+    this.#options = options;
     this.#sampleRate = args.sampleRate;
   }
 

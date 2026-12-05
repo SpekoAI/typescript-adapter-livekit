@@ -1,4 +1,5 @@
 import { APIConnectionError, APIError, APIStatusError, APITimeoutError } from '@livekit/agents';
+import { SpekoConfigError } from '@spekoai/sdk';
 
 /**
  * A coded adapter/gateway fault. The `code` is what {@link toFrameworkApiError}
@@ -302,6 +303,10 @@ export function toFrameworkApiError(err: unknown): APIError {
  * @internal
  */
 export function sdkFailure(err: unknown): APIError {
+  if (err instanceof SpekoConfigError) {
+    // A local misconfiguration fails every call the same way.
+    return new APIError(err.message, { retryable: false });
+  }
   if (isAbortError(err)) {
     const message = err instanceof Error ? err.message : String(err);
     return new APITimeoutError({ message: `Speko: the request deadline passed (${message})`, options: { retryable: true } });
