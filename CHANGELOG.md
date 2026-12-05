@@ -18,7 +18,10 @@ Built on `@spekoai/sdk` 1.x and the router API. Breaking; see MIGRATION.md.
 - `intent`, `constraints`, `sttBaseUrl`/`sttApiKey` and registered tools
   are removed; `language`, `routing`, `routerUrl` and `apiKey` replace them.
 - The router's `retryable` flag decides LiveKit retries.
-- Peer `@spekoai/sdk` is `^1.0.0` (was a monorepo `workspace:` range).
+- Peer `@spekoai/sdk` is `^1.0.0` (was a monorepo `workspace:` range);
+  peers `@livekit/agents` >=1.9.1 <2 and `@livekit/rtc-node` ^1.1.
+- One Idempotency-Key per LLM turn and per TTS sentence across retries; no
+  retry once output reached LiveKit; tool calls handed over on completion.
 - The repo has its own CI; releases publish under the `next` dist-tag.
 
 ## 0.1.5

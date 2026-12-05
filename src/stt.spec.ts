@@ -14,7 +14,7 @@ import {
 import { USER_AGENT } from './version.js';
 
 const ROUTER = 'https://router.example.test';
-const KEY = 'sk_test';
+const KEY = 'sk_speko_test';
 
 function transcribeResult(overrides: Partial<TranscribeResult> = {}): TranscribeResult {
   return {
@@ -115,6 +115,21 @@ describe('SpekoSTT streaming construction', () => {
     const { speko } = makeFakeSpeko();
     const sttImpl = new SpekoSTT({ speko, language: 'en', streaming: true, routerUrl: ROUTER, apiKey: KEY });
     expect(sttImpl.capabilities).toMatchObject({ streaming: true, interimResults: true, alignedTranscript: false });
+  });
+
+  it('refuses a router host or key the socket must not use, and an unknown routing mode', () => {
+    const { speko } = makeFakeSpeko();
+    const base = { speko, language: 'en', streaming: true as const };
+    for (const routerUrl of ['http://', 'router.example.test', 'ftp://router.example.test']) {
+      expect(() => new SpekoSTT({ ...base, routerUrl, apiKey: KEY }), routerUrl).toThrow(/routerUrl must be/);
+    }
+    expect(() => new SpekoSTT({ ...base, routerUrl: ROUTER, apiKey: 'sk_live_x' })).toThrow(/sk_speko_/);
+    expect(
+      () => new SpekoSTT({ ...base, routerUrl: ROUTER, apiKey: KEY, routing: { mode: 'explict' } as never }),
+    ).toThrow(/routing.mode/);
+    expect(() => new SpekoSTT({ speko, language: 'en', routing: { mode: 'explicit' } as never })).toThrow(
+      /needs a model/,
+    );
   });
 
   it('requires routerUrl and apiKey', () => {
@@ -293,6 +308,7 @@ describe('SpekoSpeechStream', () => {
       else ws.open();
     });
     const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, maxConsecutive: 5 } });
+    stream.pushFrame(speechFrame());
 
     await vi.waitFor(() => expect(sockets.length).toBe(2), { timeout: 2000, interval: 5 });
     expect(sockets[0]!.url).toBe('wss://router.example.test/v1/stt/stream');
@@ -490,6 +506,7 @@ describe('SpekoSpeechStream', () => {
     const errors: { type: string; recoverable: boolean; error: Error }[] = [];
     sttImpl.on('error', (e) => errors.push(e));
     const stream = makeStream(createWebSocket, {}, sttImpl);
+    stream.pushFrame(speechFrame());
 
     await vi.waitFor(() => expect(errors.length).toBeGreaterThan(0), { timeout: 3000, interval: 5 });
     expect(errors[0]).toMatchObject({ type: 'stt_error', recoverable: false });
@@ -503,6 +520,7 @@ describe('SpekoSpeechStream', () => {
     const errors: { recoverable: boolean; error: Error }[] = [];
     sttImpl.on('error', (e) => errors.push(e));
     const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, maxConsecutive: 5 } }, sttImpl);
+    stream.pushFrame(speechFrame());
 
     await vi.waitFor(() => expect(errors.length).toBeGreaterThan(0), { timeout: 3000, interval: 5 });
     expect(errors[0]!.error.message).toMatch(/permanently lost \(permanent\)/);
@@ -552,11 +570,102 @@ describe('SpekoSpeechStream', () => {
       },
       sttImpl,
     );
+    stream.pushFrame(speechFrame());
 
     await vi.waitFor(() => expect(errors.length).toBeGreaterThan(0), { timeout: 3000, interval: 5 });
     expect(errors[0]!.error.message).toMatch(/permanently lost \(flapping\)/);
     expect(sockets.length).toBeLessThanOrEqual(5);
     stream.close();
+  });
+
+  it('opens no socket before the first audio frame, and none when input ends without audio', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws) => {
+      readyOnConfigure(ws);
+      ws.open();
+    });
+    const late = makeStream(createWebSocket);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(sockets).toHaveLength(0);
+    late.pushFrame(speechFrame());
+    await vi.waitFor(() => expect(sockets[0]?.audio.length).toBe(1), { timeout: 2000, interval: 5 });
+    expect(sockets[0]!.texts[0]!['type']).toBe('session.configure');
+    late.close();
+
+    const silent = makeStream(createWebSocket);
+    const { done } = collect(silent);
+    silent.endInput();
+    await done;
+    expect(sockets).toHaveLength(1);
+  });
+
+  it('keeps the turn open across an interim final, ending it on the last final', async () => {
+    const { createWebSocket } = scriptedFactory((ws) => {
+      readyOnConfigure(ws, (s) => {
+        s.deliver({ type: 'transcript.final', text: 'so the first part', interim: true });
+        s.deliver({ type: 'transcript.final', text: 'and the rest' });
+      });
+      ws.open();
+    });
+    const stream = makeStream(createWebSocket);
+    const { got, done } = collect(stream);
+    stream.pushFrame(speechFrame());
+    await vi.waitFor(() => expect(finals(got)).toHaveLength(2), { timeout: 2000, interval: 5 });
+    stream.close();
+    await done;
+    expect(got.map((e) => e.type)).toEqual([
+      stt.SpeechEventType.START_OF_SPEECH,
+      stt.SpeechEventType.FINAL_TRANSCRIPT,
+      stt.SpeechEventType.FINAL_TRANSCRIPT,
+      stt.SpeechEventType.END_OF_SPEECH,
+    ]);
+  });
+
+  it('surfaces a socket lost after the input ended but before session.closed', async () => {
+    const { createWebSocket } = scriptedFactory((ws) => {
+      readyOnConfigure(ws);
+      const send = ws.send;
+      ws.send = (data) => {
+        send(data);
+        if (typeof data === 'string' && (JSON.parse(data) as { type?: string }).type === 'session.close') {
+          ws.onclose?.({ code: 1006 });
+        }
+      };
+      ws.open();
+    });
+    const sttImpl = makeStt();
+    const errors: { error: Error; recoverable: boolean }[] = [];
+    sttImpl.on('error', (e) => errors.push(e));
+    const stream = makeStream(createWebSocket, {}, sttImpl);
+    const { done } = collect(stream);
+    stream.pushFrame(speechFrame());
+    stream.endInput();
+    await done;
+    expect(errors).toHaveLength(1);
+    expect(errors[0]!.error.message).toMatch(/before session.closed/);
+  });
+
+  it('fails a connection whose session.ready never comes, and reconnects', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws, attempt) => {
+      if (attempt > 1) readyOnConfigure(ws, (s) => s.deliver({ type: 'transcript.final', text: 'ok' }));
+      ws.open();
+    });
+    const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, openTimeoutMs: 50, maxConsecutive: 5 } });
+    const { got, done } = collect(stream);
+    stream.pushFrame(speechFrame());
+    await vi.waitFor(() => expect(finals(got)).toHaveLength(1), { timeout: 2000, interval: 5 });
+    expect(sockets.length).toBeGreaterThanOrEqual(2);
+    stream.close();
+    await done;
+  });
+
+  it('settles at once when closed while waiting for session.ready', async () => {
+    const { createWebSocket } = scriptedFactory((ws) => ws.open());
+    const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, openTimeoutMs: 60_000 } });
+    const { done } = collect(stream);
+    stream.pushFrame(speechFrame());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    stream.close();
+    await done;
   });
 
   it('uses production defaults (5 consecutive reconnects, 5 s ceiling)', () => {

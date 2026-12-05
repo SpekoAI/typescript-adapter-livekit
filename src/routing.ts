@@ -13,6 +13,22 @@ export function validateLanguage(language: string): void {
 }
 
 /**
+ * Refuse a supplied routing object the router would not read as meant: an
+ * unknown `mode` would otherwise go out as an automatic route, and an explicit
+ * route needs a model. Omitting routing altogether stays the documented default.
+ */
+export function validateRouting(routing: Routing | undefined, who: string): void {
+  if (routing === undefined) return;
+  const mode = (routing as { mode?: unknown }).mode;
+  if (mode !== 'auto' && mode !== 'explicit') {
+    throw new Error(`${who}: routing.mode must be 'auto' or 'explicit', got ${JSON.stringify(mode)}`);
+  }
+  if (mode === 'explicit' && (typeof routing.model !== 'string' || routing.model === '')) {
+    throw new Error(`${who}: explicit routing needs a model`);
+  }
+}
+
+/**
  * The fields of the chosen routing arm only. The router refuses cross-arm
  * fields (an objective on explicit routing, a provider on auto routing), so a
  * loosely built object must not reach the wire as is.

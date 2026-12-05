@@ -9,13 +9,14 @@ import {
 import type { AudioFrame } from '@livekit/rtc-node';
 import type { ProviderOptions, Routing } from '@spekoai/sdk';
 
-import { isAbortError, toFrameworkApiError } from './errors.js';
-import { routingWire, validateLanguage } from './routing.js';
+import { toFrameworkApiError } from './errors.js';
+import { routingWire, validateLanguage, validateRouting } from './routing.js';
 import {
   defaultCreateWebSocket,
   PERMANENT_WS_CLOSE_CODES,
   routerWsUrl,
   unrefTimer,
+  validateRouterTarget,
   type WebSocketFactory,
   WS_OPEN,
 } from './socket.js';
@@ -26,6 +27,10 @@ const DEFAULT_SAMPLE_RATE = 24_000;
 const NUM_CHANNELS = 1;
 /** A socket that never opens would never fire open, close or error. */
 const OPEN_TIMEOUT_MS = 10_000;
+/** From open to `session.ready`. */
+const READY_TIMEOUT_MS = 10_000;
+/** Longest silence from the router while a sentence is being synthesized. */
+const IDLE_TIMEOUT_MS = 15_000;
 
 export interface SpekoTTSOptions {
   /** The Speko router host (`SPEKO_ROUTER_URL`). */
@@ -76,8 +81,8 @@ export class SpekoTTS extends tts.TTS {
 
   constructor(options: SpekoTTSOptions) {
     validateLanguage(options.language);
-    if (!options.routerUrl) throw new Error('SpekoTTS: routerUrl is required (the Speko router host)');
-    if (!options.apiKey) throw new Error('SpekoTTS: apiKey is required');
+    validateRouterTarget(options.routerUrl, options.apiKey, 'SpekoTTS');
+    validateRouting(options.routing, 'SpekoTTS');
     const sampleRate = options.sampleRate ?? DEFAULT_SAMPLE_RATE;
     if (!Number.isInteger(sampleRate) || sampleRate < 8000 || sampleRate > 192_000) {
       throw new Error('SpekoTTS: sampleRate must be a whole number from 8000 to 192000');
@@ -140,6 +145,12 @@ export class SpekoTTSChunkedStream extends tts.ChunkedStream {
   label = 'speko.TTSChunkedStream';
   readonly #options: SpekoTTSOptions;
   readonly #sampleRate: number;
+  /**
+   * The sentence's Idempotency-Key, the same on every framework retry: once
+   * the router has admitted the sentence, a retry is refused instead of
+   * synthesized (and billed) a second time.
+   */
+  readonly #requestKey = globalThis.crypto.randomUUID();
 
   constructor(args: SpekoTTSChunkedStreamArgs) {
     super(args.text, args.tts, args.connOptions, args.abortSignal);
@@ -149,7 +160,7 @@ export class SpekoTTSChunkedStream extends tts.ChunkedStream {
 
   protected async run(): Promise<void> {
     const logger = log();
-    const requestId = globalThis.crypto.randomUUID();
+    const requestId = this.#requestKey;
     const t0 = Date.now();
     const { language, voice, sessionId } = this.#options;
     logger.info(
@@ -179,7 +190,8 @@ export class SpekoTTSChunkedStream extends tts.ChunkedStream {
     } catch (err) {
       // A barge-in aborts the in-flight synthesis: a normal user action, not a
       // provider fault, so return instead of surfacing an error.
-      if (this.abortSignal?.aborted || isAbortError(err)) {
+      // Only the framework's signal means barge-in; any other abort is a fault.
+      if (this.abortSignal?.aborted) {
         logger.info('[SpekoTTS] synthesize:aborted (barge-in)');
         return;
       }
@@ -219,10 +231,11 @@ interface StreamSentenceArgs {
 
 /**
  * One router `/v1/tts/stream` session for one sentence: `session.configure`,
- * then the text as one committed utterance after `session.ready`, then
- * `session.close`. Resolves on `session.closed` with the route; rejects with
- * an `APIError` (the router's `retryable` verdict on an error frame), or an
- * AbortError when `signal` aborts.
+ * then the text as one committed utterance after `session.ready`, and
+ * `session.close` once its `utterance.done` arrives. Resolves on
+ * `session.closed` with the route; rejects with an `APIError` (the router's
+ * `retryable` verdict on an error frame, or a deadline for ready or for the
+ * next frame), or an AbortError when `signal` aborts (after `input.cancel`).
  * @internal
  */
 export async function streamSentence(args: StreamSentenceArgs): Promise<{ route: unknown }> {
@@ -248,10 +261,22 @@ export async function streamSentence(args: StreamSentenceArgs): Promise<{ route:
 
   await new Promise<void>((resolve, reject) => {
     let settled = false;
+    let phaseTimer: ReturnType<typeof setTimeout> | undefined;
+    /** (Re)arm the deadline for the router's next frame. */
+    const expectWithin = (ms: number, what: string) => {
+      if (settled) return;
+      clearTimeout(phaseTimer);
+      phaseTimer = setTimeout(
+        () => finish(new APIConnectionError({ message: `SpekoTTS: no ${what} from the router within ${ms}ms` })),
+        ms,
+      );
+      unrefTimer(phaseTimer);
+    };
     const finish = (err?: Error) => {
       if (settled) return;
       settled = true;
       clearTimeout(openTimer);
+      clearTimeout(phaseTimer);
       signal?.removeEventListener('abort', onAbort);
       ws.onopen = null;
       ws.onmessage = null;
@@ -289,6 +314,7 @@ export async function streamSentence(args: StreamSentenceArgs): Promise<{ route:
 
     ws.onopen = () => {
       clearTimeout(openTimer);
+      expectWithin(READY_TIMEOUT_MS, 'session.ready');
       ws.send(
         JSON.stringify({
           type: 'session.configure',
@@ -304,9 +330,11 @@ export async function streamSentence(args: StreamSentenceArgs): Promise<{ route:
     ws.onmessage = (evt: MessageEvent) => {
       const data: unknown = evt.data;
       if (typeof data !== 'string') {
+        expectWithin(IDLE_TIMEOUT_MS, 'audio');
         if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) emit(bstream.write(data));
         return;
       }
+      if (route !== undefined) expectWithin(IDLE_TIMEOUT_MS, 'frame');
       let frame: Record<string, unknown>;
       try {
         frame = JSON.parse(data) as Record<string, unknown>;
@@ -315,7 +343,7 @@ export async function streamSentence(args: StreamSentenceArgs): Promise<{ route:
       }
       switch (frame['type']) {
         case 'session.ready': {
-          route = frame['route'];
+          route = frame['route'] ?? null;
           const audio = frame['audio'] as { encoding?: string; sample_rate_hz?: number; channels?: number } | undefined;
           // A server that reports the format must report the one asked for.
           if (
@@ -331,10 +359,14 @@ export async function streamSentence(args: StreamSentenceArgs): Promise<{ route:
           }
           ws.send(JSON.stringify({ type: 'input.append', text }));
           ws.send(JSON.stringify({ type: 'input.commit' }));
-          // The router finishes the utterance, then ends with session.closed.
-          ws.send(JSON.stringify({ type: 'session.close' }));
+          // session.close waits for utterance.done: once closed, the router
+          // reads no more controls, so a barge-in could not cancel.
+          expectWithin(IDLE_TIMEOUT_MS, 'audio');
           return;
         }
+        case 'utterance.done':
+          ws.send(JSON.stringify({ type: 'session.close' }));
+          return;
         case 'session.closed':
           emit(bstream.flush());
           finish();
@@ -365,9 +397,9 @@ export async function streamSentence(args: StreamSentenceArgs): Promise<{ route:
   });
 
   if (frameCount === 0) {
-    // Empty audio is a transient provider glitch: retryable, so the framework
-    // re-requests (and auto routing can pick another provider).
-    throw new APIError('SpekoTTS: the router returned empty audio', { retryable: true });
+    // The session closed cleanly, so the router billed it: a retry would be
+    // refused under the same key anyway.
+    throw new APIError('SpekoTTS: the router returned empty audio', { retryable: false });
   }
   return { route };
 }

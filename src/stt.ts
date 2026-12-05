@@ -4,13 +4,14 @@ import type { AudioFrame } from '@livekit/rtc-node';
 import type { Routing, Speko } from '@spekoai/sdk';
 
 import { framesToWav } from './audio.js';
-import { isAbortError, toFrameworkApiError } from './errors.js';
-import { routingWire, validateLanguage } from './routing.js';
+import { toFrameworkApiError } from './errors.js';
+import { routingWire, validateLanguage, validateRouting } from './routing.js';
 import {
   defaultCreateWebSocket,
   PERMANENT_WS_CLOSE_CODES,
   routerWsUrl,
   unrefTimer,
+  validateRouterTarget,
   type WebSocketFactory,
   WS_OPEN,
 } from './socket.js';
@@ -106,19 +107,15 @@ export class SpekoSTT extends stt.STT {
         'SpekoSTT: keywords need streaming mode (the router refuses STT options on batch transcription).',
       );
     }
+    validateRouting(options.routing, 'SpekoSTT');
     if (streaming) {
-      if (!options.routerUrl) {
+      if (!options.routerUrl || !options.apiKey) {
         throw new Error(
-          'SpekoSTT: streaming mode requires `routerUrl` (the SDK client does not expose it). ' +
-            'Pass the same router host you gave the Speko client.',
+          'SpekoSTT: streaming mode requires `routerUrl` and `apiKey` (the SDK client does not expose them). ' +
+            'Pass the same router host and API key you gave the Speko client.',
         );
       }
-      if (!options.apiKey) {
-        throw new Error(
-          'SpekoSTT: streaming mode requires `apiKey` (the SDK client does not expose it). ' +
-            'Pass the same API key you gave the Speko client.',
-        );
-      }
+      validateRouterTarget(options.routerUrl, options.apiKey, 'SpekoSTT');
     }
     this.#speko = options.speko;
     this.#language = options.language;
@@ -156,7 +153,8 @@ export class SpekoSTT extends stt.STT {
       // An abort (barge-in) propagates unchanged for the framework to handle.
       // Any other fault becomes a classified APIError so the batch STT retry
       // loop engages (a transient blip retries instead of closing the call).
-      if (isAbortError(err) || abortSignal?.aborted) throw err;
+      // Only the framework's signal means barge-in; an SDK deadline's abort is a fault.
+      if (abortSignal?.aborted) throw err;
       throw toFrameworkApiError(err);
     }
 
@@ -395,6 +393,8 @@ export class SpekoSpeechStream extends stt.SpeechStream {
   #transcriptsEmitted = 0;
   #audioMsPumped = 0;
   #summaryLogged = false;
+  /** Fails the open connection; set while one is open, so close() settles it. */
+  #stopConnection: (() => void) | undefined;
 
   /**
    * True once this stream can no longer accept input (closed, or the
@@ -423,6 +423,7 @@ export class SpekoSpeechStream extends stt.SpeechStream {
 
   override close(): void {
     super.close();
+    this.#stopConnection?.();
     // Fallback summary for a wedged connection: run()'s finally logs the
     // complete counters first when the loop unwinds promptly (#summaryLogged
     // dedupes); this only fires if it never does.
@@ -446,6 +447,11 @@ export class SpekoSpeechStream extends stt.SpeechStream {
     // unsubscribed caller track) is distinguishable from a genuinely failing
     // live call.
     let everPumpedAudio = false;
+
+    // The edge expects session.configure soon after the upgrade, and it must
+    // declare the input format, so no socket opens before the first frame:
+    // a participant who publishes late is not refused for being silent.
+    if (!(await this.#awaitFirstFrame(inputIterator))) return;
 
     while (!this.closed && !inputDone) {
       const connectionStartedAt = Date.now();
@@ -525,6 +531,21 @@ export class SpekoSpeechStream extends stt.SpeechStream {
    * `true` when the input finished cleanly. Rejects on a failure with input
    * still pending (a PermanentStreamError when retrying cannot help).
    */
+  /** Read the first audio frame (its format and the frame kept for sending); false when input ends first. */
+  async #awaitFirstFrame(
+    inputIterator: AsyncIterator<AudioFrame | typeof stt.SpeechStream.FLUSH_SENTINEL>,
+  ): Promise<boolean> {
+    while (!this.closed) {
+      const result = await inputIterator.next();
+      if (result.done) return false;
+      if (result.value === stt.SpeechStream.FLUSH_SENTINEL) continue;
+      this.#pendingFrame = result.value;
+      this.#format = { sampleRate: result.value.sampleRate, channels: result.value.channels };
+      return true;
+    }
+    return false;
+  }
+
   #runOneConnection(
     inputIterator: AsyncIterator<AudioFrame | typeof stt.SpeechStream.FLUSH_SENTINEL>,
     progress: { audioPumped: boolean },
@@ -538,6 +559,7 @@ export class SpekoSpeechStream extends stt.SpeechStream {
       let pumping = false;
       let opened = false;
       let openTimer: ReturnType<typeof setTimeout>;
+      let readyTimer: ReturnType<typeof setTimeout> | undefined;
       let markReady: () => void = () => {};
       let markStopped: () => void = () => {};
       const ready = new Promise<void>((r) => {
@@ -549,6 +571,8 @@ export class SpekoSpeechStream extends stt.SpeechStream {
 
       const cleanup = () => {
         clearTimeout(openTimer);
+        clearTimeout(readyTimer);
+        this.#stopConnection = undefined;
         markStopped();
         ws.onopen = null;
         ws.onmessage = null;
@@ -572,6 +596,7 @@ export class SpekoSpeechStream extends stt.SpeechStream {
         }
         reject(err);
       };
+      this.#stopConnection = () => fail(new Error('Speko streaming STT stream closed'));
 
       // Watchdog: a socket that never opens would never fire open/close/error.
       openTimer = setTimeout(() => {
@@ -624,6 +649,12 @@ export class SpekoSpeechStream extends stt.SpeechStream {
             return;
           }
           if (ws.readyState !== WS_OPEN) return;
+          // A socket that opened but never admits the session must not hang the call.
+          readyTimer = setTimeout(
+            () => fail(new Error(`Speko streaming STT: no session.ready within ${this.#policy.openTimeoutMs}ms`)),
+            this.#policy.openTimeoutMs,
+          );
+          unrefTimer(readyTimer);
           ws.send(JSON.stringify(this.#configureFrame(this.#format)));
           // No audio before session.ready.
           await Promise.race([ready, stopped]);
@@ -680,13 +711,15 @@ export class SpekoSpeechStream extends stt.SpeechStream {
         }
         switch (frame['type']) {
           case 'session.ready':
+            clearTimeout(readyTimer);
             markReady();
             return;
           case 'transcript.delta':
             this.#emitTranscript(frame['text'], false, frame['segments']);
             return;
           case 'transcript.final':
-            this.#emitTranscript(frame['text'], true, frame['segments']);
+            // An interim final closes part of a segment still being spoken.
+            this.#emitTranscript(frame['text'], true, frame['segments'], frame['interim'] === true);
             return;
           case 'session.closed':
             if (inputFinished) {
@@ -715,9 +748,18 @@ export class SpekoSpeechStream extends stt.SpeechStream {
         }
       };
 
+      // The input is over but session.closed never came: the provider's last
+      // words may be lost, and the consumed audio cannot be sent again.
+      const endedWithoutClosed = (how: string) => {
+        this.#surfaceSessionError(
+          new Error(`Speko streaming STT ${how} before session.closed; the last words may be lost`),
+        );
+        settle(true);
+      };
+
       ws.onerror = () => {
         if (inputFinished) {
-          settle(true);
+          endedWithoutClosed('socket failed');
         } else {
           fail(new Error('Speko streaming STT WebSocket error'));
         }
@@ -737,7 +779,7 @@ export class SpekoSpeechStream extends stt.SpeechStream {
           return;
         }
         if (inputFinished) {
-          settle(true);
+          endedWithoutClosed(`socket closed (code ${evt.code})`);
           return;
         }
         fail(new Error(`Speko streaming STT WebSocket closed unexpectedly (code ${evt.code})`));
@@ -765,7 +807,7 @@ export class SpekoSpeechStream extends stt.SpeechStream {
     };
   }
 
-  #emitTranscript(rawText: unknown, isFinal: boolean, rawSegments: unknown): void {
+  #emitTranscript(rawText: unknown, isFinal: boolean, rawSegments: unknown, interimFinal = false): void {
     if (this.queue.closed) return;
     this.#framesReceived += 1;
     if (isFinal) this.#finalsReceived += 1;
@@ -794,8 +836,11 @@ export class SpekoSpeechStream extends stt.SpeechStream {
     if (isFinal) {
       this.queue.put({ type: stt.SpeechEventType.FINAL_TRANSCRIPT, alternatives: [speechData] });
       this.#transcriptsEmitted += 1;
-      this.#speaking = false;
-      this.queue.put({ type: stt.SpeechEventType.END_OF_SPEECH });
+      // The turn stays open until the segment's last final.
+      if (!interimFinal) {
+        this.#speaking = false;
+        this.queue.put({ type: stt.SpeechEventType.END_OF_SPEECH });
+      }
     } else {
       this.queue.put({ type: stt.SpeechEventType.INTERIM_TRANSCRIPT, alternatives: [speechData] });
       this.#transcriptsEmitted += 1;

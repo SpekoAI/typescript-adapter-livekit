@@ -20,8 +20,12 @@ the `next` dist-tag: `npm install @spekoai/adapter-livekit@next @spekoai/sdk@nex
 | `optimizeFor: 'latency'` (and the other values) | `routing: { mode: 'auto', objective: 'latency' }` |
 | `constraints` (allowed or pinned providers) | `routing: { mode: 'auto', allow_providers, deny_providers }`, or `{ mode: 'explicit', provider, model }` to pin one model |
 | Failover across providers | The router fails over inside an `auto` routing's provider set; `explicit` routing has none |
-| `sttKeywords` with any STT | Streaming STT only; with `sttStreaming: false` it throws |
-| Registered (webhook or builtin) tools run by the Speko server | Removed. Pass function tools (`tools`) or LiveKit tools; your worker runs them |
+| `sttOptions.keywords` | `sttKeywords`, streaming STT only; with `sttStreaming: false` it throws |
+| `sttOptions.language` (a provider language apart from the intent's) | Removed: `language` is the one language of the call |
+| `ttsOptions.speed`, `ttsOptions.instructions` | `ttsOptions.providerOptions`, e.g. `{ cartesia: { speed: 1.1 } }` or `{ elevenlabs: { speed: 1.1 } }`; the router does not admit instructions yet |
+| `sessionId` sent with each request for usage attribution | `sessionId` tags local log lines only |
+| Registered (webhook or builtin) tools run by the Speko server | Removed. Pass function tools (`tools`) or LiveKit tools; your worker runs them, so each tool in `tools` needs a LiveKit tool of the same name that executes it |
+| Peers `@livekit/agents` ^1.2, `@livekit/rtc-node` ^0.13 | `@livekit/agents` >=1.9.1 <2, `@livekit/rtc-node` ^1.1 (1.9.1 is the first LiveKit release that reports a failed TTS request without an unhandled rejection) |
 | `ttsOptions` | `{ sampleRate?, providerOptions? }`; `providerOptions` is the router's `provider_options`, keyed by provider |
 
 ```ts

@@ -1,4 +1,4 @@
-import { type APIConnectOptions, DEFAULT_API_CONNECT_OPTIONS, llm, log } from '@livekit/agents';
+import { type APIConnectOptions, APIError, DEFAULT_API_CONNECT_OPTIONS, llm, log } from '@livekit/agents';
 import type {
   FunctionTool,
   InputItem,
@@ -9,6 +9,7 @@ import type {
 } from '@spekoai/sdk';
 
 import { isAbortError, SpekoAdapterError, toFrameworkApiError } from './errors.js';
+import { validateRouting } from './routing.js';
 
 export { SpekoAdapterError };
 
@@ -62,6 +63,7 @@ export class SpekoLLM extends llm.LLM {
     if (maxTokens !== undefined && (!Number.isInteger(maxTokens) || maxTokens < 1)) {
       throw new Error('SpekoLLM: maxTokens must be a positive whole number');
     }
+    validateRouting(options.routing, 'SpekoLLM');
     this.#options = options;
   }
 
@@ -89,6 +91,7 @@ export class SpekoLLM extends llm.LLM {
       generation: this.#nextGeneration(),
       chatCtx: params.chatCtx,
       toolCtx: params.toolCtx,
+      toolChoice: params.toolChoice,
       connOptions: params.connOptions ?? DEFAULT_API_CONNECT_OPTIONS,
       options: this.#options,
     });
@@ -115,6 +118,7 @@ interface SpekoLLMStreamArgs {
   generation: SpekoLLMGenerationInfo;
   chatCtx: llm.ChatContext;
   toolCtx?: llm.ToolContextLike;
+  toolChoice?: llm.ToolChoice;
   connOptions: APIConnectOptions;
   options: SpekoLLMOptions;
 }
@@ -122,11 +126,20 @@ interface SpekoLLMStreamArgs {
 class SpekoLLMStream extends llm.LLMStream {
   readonly #options: SpekoLLMOptions;
   readonly #generation: SpekoLLMGenerationInfo;
+  readonly #toolChoice: llm.ToolChoice | undefined;
+  /**
+   * The turn's Idempotency-Key, the same on every framework retry: a retry
+   * the router already admitted is refused instead of run (and billed) twice.
+   */
+  readonly #requestKey = globalThis.crypto.randomUUID();
+  /** Set once text or a tool call reached LiveKit; a retry would repeat it. */
+  #outputQueued = false;
 
   constructor(parent: SpekoLLM, args: SpekoLLMStreamArgs) {
     super(parent, { chatCtx: args.chatCtx, toolCtx: args.toolCtx, connOptions: args.connOptions });
     this.#options = args.options;
     this.#generation = args.generation;
+    this.#toolChoice = args.toolChoice;
   }
 
   protected async run(): Promise<void> {
@@ -135,7 +148,9 @@ class SpekoLLMStream extends llm.LLMStream {
     } catch (err) {
       // The framework aborts an in-flight turn when the user starts speaking:
       // a normal barge-in, so return cleanly and let the next turn proceed.
-      if (this.abortController.signal.aborted || isAbortError(err)) {
+      // Only the framework's own abort is a barge-in; an SDK deadline's
+      // AbortError is a fault and is classified below.
+      if (this.abortController.signal.aborted) {
         if (isAbortError(err)) {
           log().info('[SpekoLLM] complete:aborted (barge-in)');
         } else {
@@ -148,8 +163,14 @@ class SpekoLLMStream extends llm.LLMStream {
         this.#notifyGenerationAborted();
         return;
       }
-      // A classified APIError lets the framework's retry loop re-issue the turn.
-      throw toFrameworkApiError(err);
+      // A classified APIError lets the framework's retry loop re-issue the turn,
+      // unless output already reached LiveKit: a retry would say it again or
+      // run the tool again.
+      const error = toFrameworkApiError(err);
+      if (this.#outputQueued && error.retryable) {
+        throw new APIError(`${error.message} (after output started; not retried)`, { retryable: false });
+      }
+      throw error;
     }
   }
 
@@ -170,7 +191,7 @@ class SpekoLLMStream extends llm.LLMStream {
     // Without these logs a turn that queues nothing looks like a silent
     // session. Grep the worker for `[SpekoLLM]` for the per-turn timeline.
     const logger = log();
-    const requestId = globalThis.crypto.randomUUID();
+    const requestId = this.#requestKey;
     const t0 = Date.now();
     const { speko, routing, temperature, maxTokens, sessionId } = this.#options;
 
@@ -182,7 +203,10 @@ class SpekoLLMStream extends llm.LLMStream {
       );
       throw new SpekoAdapterError('SpekoLLM: ChatContext produced no convertible items', 'INVALID_CONTEXT');
     }
-    const tools = mergeTools(this.#options.tools, toolCtxToSpekoTools(this.toolCtx));
+    // toolChoice 'none' asks for a spoken answer (LiveKit's last step after
+    // the tool-step limit): offer no tools at all.
+    const tools =
+      this.#toolChoice === 'none' ? undefined : mergeTools(this.#options.tools, toolCtxToSpekoTools(this.toolCtx));
 
     logger.info(
       { requestId, sessionId, itemCount: input.length, toolCount: tools?.length ?? 0 },
@@ -192,11 +216,12 @@ class SpekoLLMStream extends llm.LLMStream {
     let stopReason: StopReason | undefined;
     let usage: RouterUsage | undefined;
     let textLength = 0;
-    let toolCallCount = 0;
+    const toolCalls: llm.FunctionCall[] = [];
     try {
       for await (const event of speko.completeStream({
         input,
         max_output_tokens: maxTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+        idempotencyKey: requestId,
         ...(routing !== undefined && { routing }),
         ...(tools !== undefined && { tools }),
         ...(temperature !== undefined && { temperature }),
@@ -205,25 +230,21 @@ class SpekoLLMStream extends llm.LLMStream {
         if (event.type === 'response.text.delta') {
           if (event.delta.length === 0) continue;
           textLength += event.delta.length;
+          this.#outputQueued = true;
           this.queue.put({
             id: requestId,
             delta: { role: 'assistant', content: event.delta },
           });
         } else if (event.type === 'response.item.completed' && event.item.type === 'function_call') {
-          toolCallCount += 1;
-          this.queue.put({
-            id: requestId,
-            delta: {
-              role: 'assistant',
-              toolCalls: [
-                llm.FunctionCall.create({
-                  callId: event.item.call_id,
-                  name: event.item.name,
-                  args: event.item.arguments,
-                }),
-              ],
-            },
-          });
+          // Held until response.completed: a stream cut after a call item
+          // must not have handed LiveKit a tool to run.
+          toolCalls.push(
+            llm.FunctionCall.create({
+              callId: event.item.call_id,
+              name: event.item.name,
+              args: event.item.arguments,
+            }),
+          );
         } else if (event.type === 'response.completed') {
           stopReason = event.stop_reason;
           usage = event.usage;
@@ -241,9 +262,15 @@ class SpekoLLMStream extends llm.LLMStream {
     }
 
     logger.info(
-      { requestId, elapsedMs: Date.now() - t0, stopReason, textLength, toolCallCount, usage },
+      { requestId, elapsedMs: Date.now() - t0, stopReason, textLength, toolCallCount: toolCalls.length, usage },
       '[SpekoLLM] complete:response',
     );
+
+    const toolCallCount = toolCalls.length;
+    if (toolCallCount > 0) {
+      this.#outputQueued = true;
+      this.queue.put({ id: requestId, delta: { role: 'assistant', toolCalls } });
+    }
 
     // No text and no call would leave the session silent with no error.
     if (textLength === 0 && toolCallCount === 0) {
@@ -251,8 +278,14 @@ class SpekoLLMStream extends llm.LLMStream {
     }
 
     if (usage !== undefined) {
-      const promptTokens = usage.input_tokens ?? 0;
-      const completionTokens = usage.output_tokens ?? 0;
+      // The router's usage lines are disjoint: cached and cache-write tokens
+      // are not repeated in input_tokens, nor reasoning in output_tokens.
+      const promptTokens =
+        (usage.input_tokens ?? 0) +
+        (usage.cached_input_tokens ?? 0) +
+        (usage.cache_write_5m_tokens ?? 0) +
+        (usage.cache_write_1h_tokens ?? 0);
+      const completionTokens = (usage.output_tokens ?? 0) + (usage.reasoning_tokens ?? 0);
       this.queue.put({
         id: requestId,
         delta: { role: 'assistant' },

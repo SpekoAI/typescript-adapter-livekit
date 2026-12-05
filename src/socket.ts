@@ -25,9 +25,31 @@ export function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
   (timer as unknown as { unref?: () => void }).unref?.();
 }
 
-/** The router's WebSocket URL for `path`, from its http(s) host. */
+/**
+ * Refuse a router host or key the sockets must not use, before any socket
+ * opens: the key rides the upgrade, so it must only go to an absolute
+ * http(s) router host, and only an `sk_speko_` key is a router key (the same
+ * checks the SDK makes for its own calls).
+ */
+export function validateRouterTarget(routerUrl: string, apiKey: string, who: string): void {
+  let url: URL;
+  try {
+    url = new URL(routerUrl);
+  } catch {
+    throw new Error(`${who}: routerUrl must be an absolute http(s) URL, got ${JSON.stringify(routerUrl)}`);
+  }
+  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.hostname === '') {
+    throw new Error(`${who}: routerUrl must be an absolute http(s) URL, got ${JSON.stringify(routerUrl)}`);
+  }
+  if (typeof apiKey !== 'string' || !apiKey.startsWith('sk_speko_')) {
+    throw new Error(`${who}: apiKey must be a Speko API key (sk_speko_...)`);
+  }
+}
+
+/** The router's WebSocket URL for `path`, built from the parsed http(s) host. */
 export function routerWsUrl(routerUrl: string, path: string): string {
-  const trimmed = routerUrl.replace(/\/+$/, '');
-  const ws = trimmed.replace(/^http(s?):\/\//, (_m, s: string) => `ws${s}://`);
-  return `${ws}${path}`;
+  const url = new URL(routerUrl);
+  const scheme = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  const base = url.pathname.replace(/\/+$/, '');
+  return `${scheme}//${url.host}${base}${path}`;
 }

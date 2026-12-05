@@ -29,7 +29,7 @@ function makeFakeVAD() {
   } as unknown as Parameters<typeof createSpekoComponents>[0]['vad'];
 }
 
-const streamingCreds = { routerUrl: 'https://router.example.test', apiKey: 'sk_test' };
+const streamingCreds = { routerUrl: 'https://router.example.test', apiKey: 'sk_speko_test' };
 
 describe('createSpekoComponents', () => {
   it('returns StreamAdapter-wrapped STT and TTS plus a raw LLM in batch mode', () => {
@@ -139,8 +139,11 @@ describe('createSpekoComponents', () => {
         if (frame['type'] === 'session.configure') {
           this.onmessage?.({ data: JSON.stringify({ type: 'session.ready', request_id: 'r', route: {} }) });
         }
-        if (frame['type'] === 'session.close') {
+        if (frame['type'] === 'input.commit') {
           this.onmessage?.({ data: new ArrayBuffer(640) });
+          this.onmessage?.({ data: JSON.stringify({ type: 'utterance.done', sequence: 1 }) });
+        }
+        if (frame['type'] === 'session.close') {
           this.onmessage?.({ data: JSON.stringify({ type: 'session.closed', usage: {} }) });
         }
       }

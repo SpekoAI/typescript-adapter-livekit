@@ -1,5 +1,5 @@
 import { initializeLogger, llm } from '@livekit/agents';
-import type { CompleteParams, CompleteStreamEvent, Speko } from '@spekoai/sdk';
+import { type CompleteParams, type CompleteStreamEvent, type Speko, SpekoApiError } from '@spekoai/sdk';
 import { describe, expect, it, vi } from 'vitest';
 
 import { chatContextToSpeko, SpekoLLM, type SpekoLLMGenerationInfo } from './llm.js';
@@ -92,7 +92,8 @@ describe('SpekoLLM', () => {
     const response = await model.chat({ chatCtx: makeCtx([{ role: 'user', content: 'hi' }]) }).collect();
 
     expect(response.text).toBe('Hello');
-    expect(response.usage).toMatchObject({ promptTokens: 7, completionTokens: 3, promptCachedTokens: 2, totalTokens: 10 });
+    // Disjoint lines: 7 uncached + 2 cached prompt tokens, 3 output tokens.
+    expect(response.usage).toMatchObject({ promptTokens: 9, completionTokens: 3, promptCachedTokens: 2, totalTokens: 12 });
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({
       input: [{ type: 'message', role: 'user', content: text('hi') }],
@@ -102,6 +103,112 @@ describe('SpekoLLM', () => {
       tools: [{ name: 'lookup', description: 'Look up', parameters: { type: 'object' } }],
     });
     expect(calls[0]!.signal).toBeInstanceOf(AbortSignal);
+    expect(calls[0]!.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  it('counts cache writes in the prompt and reasoning in the completion', async () => {
+    const { speko } = fakeSpeko([
+      { type: 'response.text.delta', output_index: 0, delta: 'ok' },
+      completed({
+        input_tokens: 1,
+        cached_input_tokens: 2,
+        cache_write_5m_tokens: 3,
+        cache_write_1h_tokens: 4,
+        output_tokens: 5,
+        reasoning_tokens: 6,
+      } as never),
+    ]);
+    const response = await new SpekoLLM({ speko }).chat({ chatCtx: makeCtx([{ role: 'user', content: 'hi' }]) }).collect();
+    expect(response.usage).toMatchObject({ promptTokens: 10, promptCachedTokens: 2, completionTokens: 11, totalTokens: 21 });
+  });
+
+  it("offers no tools when LiveKit asks for toolChoice 'none'", async () => {
+    const { speko, calls } = fakeSpeko([{ type: 'response.text.delta', output_index: 0, delta: 'ok' }, completed()]);
+    await new SpekoLLM({ speko, tools: [{ name: 'lookup' }] })
+      .chat({ chatCtx: makeCtx([{ role: 'user', content: 'hi' }]), toolChoice: 'none' })
+      .collect();
+    expect('tools' in calls[0]!).toBe(false);
+  });
+
+  /** A Speko whose stream yields `events` and then fails with `error`, recording each call. */
+  function failingSpeko(events: CompleteStreamEvent[], error: Error) {
+    const calls: CompleteParams[] = [];
+    const speko = {
+      async *completeStream(params: CompleteParams): AsyncIterableIterator<CompleteStreamEvent> {
+        calls.push(params);
+        for (const event of events) yield event;
+        throw error;
+      },
+    } as unknown as Speko;
+    return { speko, calls };
+  }
+
+  async function runFailing(speko: Speko, maxRetry: number) {
+    const model = new SpekoLLM({ speko });
+    const errors: { retryable: boolean }[] = [];
+    model.on('error', (e: { error: { retryable: boolean } }) => errors.push(e.error));
+    let response: Awaited<ReturnType<llm.LLMStream['collect']>> | undefined;
+    try {
+      response = await model
+        .chat({
+          chatCtx: makeCtx([{ role: 'user', content: 'book it' }]),
+          connOptions: { maxRetry, retryIntervalMs: 0, timeoutMs: 1000 },
+        })
+        .collect();
+    } catch {
+      // The reader may also see the failure.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return { errors, response };
+  }
+
+  const truncated = () => new SpekoApiError('stream ended early', 200, 'STREAM_TRUNCATED');
+
+  it('hands LiveKit no tool call from a stream cut before response.completed, and retries under the same key', async () => {
+    const { speko, calls } = failingSpeko(
+      [
+        {
+          type: 'response.item.completed',
+          output_index: 0,
+          item: { type: 'function_call', call_id: 'c1', name: 'book', arguments: '{}' },
+        },
+      ],
+      truncated(),
+    );
+    const { errors, response } = await runFailing(speko, 1);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.idempotencyKey).toBe(calls[1]!.idempotencyKey);
+    expect(response?.toolCalls ?? []).toEqual([]);
+    expect(errors).toHaveLength(1);
+  });
+
+  it('does not retry once text reached LiveKit', async () => {
+    const { speko, calls } = failingSpeko([{ type: 'response.text.delta', output_index: 0, delta: 'Sure, ' }], truncated());
+    const { errors } = await runFailing(speko, 2);
+    expect(calls).toHaveLength(1);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]!.retryable).toBe(false);
+  });
+
+  it('treats an SDK deadline (AbortError without a barge-in) as a failure, not an abort', async () => {
+    const aborted: SpekoLLMGenerationInfo[] = [];
+    const { speko } = failingSpeko([], new DOMException('timed out', 'AbortError'));
+    const model = new SpekoLLM({ speko, onGenerationAborted: (info) => aborted.push(info) });
+    const errors: unknown[] = [];
+    model.on('error', (e: { error: unknown }) => errors.push(e.error));
+    try {
+      await model
+        .chat({
+          chatCtx: makeCtx([{ role: 'user', content: 'hi' }]),
+          connOptions: { maxRetry: 0, retryIntervalMs: 0, timeoutMs: 1000 },
+        })
+        .collect();
+    } catch {
+      // ignore
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(aborted).toEqual([]);
+    expect(errors).toHaveLength(1);
   });
 
   it('sends maxTokens as max_output_tokens and omits unset routing, tools and temperature', async () => {

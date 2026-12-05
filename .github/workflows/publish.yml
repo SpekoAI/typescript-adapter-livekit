@@ -24,6 +24,16 @@ jobs:
         with:
           node-version: 24
 
+      # Only a reviewed commit on next may be published: a tag on any other
+      # branch (a draft PR, say) stops here.
+      - name: Verify the tagged commit is on next
+        run: |
+          git fetch --no-tags origin next
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/next; then
+            echo "::error::tag ${GITHUB_REF_NAME} (${GITHUB_SHA}) is not on origin/next"
+            exit 1
+          fi
+
       - name: Verify package version matches tag
         run: |
           VERSION="${GITHUB_REF_NAME#v}"

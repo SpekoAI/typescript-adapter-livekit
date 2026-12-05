@@ -76,17 +76,17 @@ function speaking(chunks: Uint8Array[], ready: object = {}) {
     if (frame['type'] === 'session.configure') {
       ws.deliver({ type: 'session.ready', request_id: 'req_1', route: { provider: 'cartesia', model: 'sonic-3' }, ...ready });
     }
-    if (frame['type'] === 'session.close') {
+    if (frame['type'] === 'input.commit') {
       ws.deliver({ type: 'utterance.started', sequence: 1 });
       for (const chunk of chunks) ws.audio(chunk);
       ws.deliver({ type: 'utterance.done', sequence: 1 });
-      ws.deliver({ type: 'session.closed', usage: { characters: 11 } });
     }
+    if (frame['type'] === 'session.close') ws.deliver({ type: 'session.closed', usage: { characters: 11 } });
   };
 }
 
 function makeTts(createWebSocket: WebSocketFactory, extra: Partial<SpekoTTSOptions> = {}) {
-  return new SpekoTTS({ routerUrl: ROUTER, apiKey: 'sk_test', language: 'en', createWebSocket, ...extra });
+  return new SpekoTTS({ routerUrl: ROUTER, apiKey: 'sk_speko_test', language: 'en', createWebSocket, ...extra });
 }
 
 async function collect(tts: SpekoTTS, text = 'hello there') {
@@ -101,7 +101,7 @@ async function collect(tts: SpekoTTS, text = 'hello there') {
  */
 async function failure(createWebSocket: WebSocketFactory, extra: Partial<SpekoTTSOptions> = {}): Promise<unknown> {
   return streamSentence({
-    options: { routerUrl: ROUTER, apiKey: 'sk_test', language: 'en', createWebSocket, ...extra },
+    options: { routerUrl: ROUTER, apiKey: 'sk_speko_test', language: 'en', createWebSocket, ...extra },
     sampleRate: extra.sampleRate ?? 24_000,
     text: 'hi',
     requestId: globalThis.crypto.randomUUID(),
@@ -121,7 +121,7 @@ describe('SpekoTTS', () => {
 
     expect(sockets).toHaveLength(2);
     expect(sockets[0]!.url).toBe('wss://router.example.test/v1/tts/stream');
-    expect(sockets[0]!.headers['Authorization']).toBe('Bearer sk_test');
+    expect(sockets[0]!.headers['Authorization']).toBe('Bearer sk_speko_test');
     expect(sockets[0]!.headers['User-Agent']).toBe(USER_AGENT);
     expect(sockets[0]!.headers['Idempotency-Key']).toMatch(/^[0-9a-f-]{36}$/);
     expect(sockets[0]!.headers['Idempotency-Key']).not.toBe(sockets[1]!.headers['Idempotency-Key']);
@@ -202,7 +202,7 @@ describe('SpekoTTS', () => {
   it('a drop after audio is retryable for the session, but not once audio was queued for playback', async () => {
     const { createWebSocket } = fakeRouter((ws, frame) => {
       if (frame['type'] === 'session.configure') ws.deliver({ type: 'session.ready', request_id: 'r', route: {} });
-      if (frame['type'] === 'session.close') {
+      if (frame['type'] === 'input.commit') {
         ws.audio(silentPcm(24_000, 100));
         ws.onclose?.({ code: 1006 });
       }
@@ -226,11 +226,92 @@ describe('SpekoTTS', () => {
     }
   });
 
-  it('turns empty audio into a retryable APIError', async () => {
+  it('turns empty audio after a clean, billed session into a non-retryable APIError', async () => {
     const { createWebSocket } = fakeRouter(speaking([]));
     const err = await failure(createWebSocket);
     expect(err).toBeInstanceOf(APIError);
-    expect((err as APIError).retryable).toBe(true);
+    expect((err as APIError).retryable).toBe(false);
+  });
+
+  it('sends session.close only after utterance.done, and plays audio that arrives before it', async () => {
+    const { sockets, createWebSocket } = fakeRouter((ws, frame) => {
+      if (frame['type'] === 'session.configure') ws.deliver({ type: 'session.ready', request_id: 'r', route: {} });
+      if (frame['type'] === 'input.commit') {
+        ws.deliver({ type: 'utterance.started', sequence: 1 });
+        ws.audio(silentPcm(24_000, 40));
+        setTimeout(() => {
+          // Still synthesizing: nothing may have closed the session yet.
+          expect(ws.sent.map((f) => f['type'])).not.toContain('session.close');
+          ws.audio(silentPcm(24_000, 40));
+          ws.deliver({ type: 'utterance.done', sequence: 1 });
+        }, 20);
+      }
+      if (frame['type'] === 'session.close') ws.deliver({ type: 'session.closed', usage: {} });
+    });
+    const frames = await collect(makeTts(createWebSocket));
+    expect(frames).toHaveLength(4);
+    expect(sockets[0]!.sent.map((f) => f['type'])).toEqual([
+      'session.configure',
+      'input.append',
+      'input.commit',
+      'session.close',
+    ]);
+  });
+
+  it('a barge-in before utterance.done sends input.cancel, never session.close, and ends quietly', async () => {
+    const controller = new AbortController();
+    const { sockets, createWebSocket } = fakeRouter((ws, frame) => {
+      if (frame['type'] === 'session.configure') ws.deliver({ type: 'session.ready', request_id: 'r', route: {} });
+      if (frame['type'] === 'input.commit') {
+        ws.audio(silentPcm(24_000, 40));
+        setTimeout(() => controller.abort(), 10);
+      }
+    });
+    const tts = makeTts(createWebSocket);
+    const errors: unknown[] = [];
+    tts.on('error', (e: { error: unknown }) => errors.push(e.error));
+    for await (const _ of tts.synthesize('hello', undefined, controller.signal)) void _;
+    const types = sockets[0]!.sent.map((f) => f['type']);
+    expect(types).toContain('input.cancel');
+    expect(types).not.toContain('session.close');
+    expect(errors).toEqual([]);
+  });
+
+  it('keeps one Idempotency-Key for a sentence across framework retries', async () => {
+    const { sockets, createWebSocket } = fakeRouter((ws, frame) => {
+      if (sockets.length === 1 && frame['type'] === 'session.configure') {
+        ws.onclose?.({ code: 1006 });
+        return;
+      }
+      speaking([silentPcm(24_000, 20)])(ws, frame);
+    });
+    const tts = makeTts(createWebSocket);
+    const frames: unknown[] = [];
+    for await (const audio of tts.synthesize('hi', { maxRetry: 1, retryIntervalMs: 0, timeoutMs: 1000 })) {
+      frames.push(audio);
+    }
+    expect(frames).toHaveLength(1);
+    expect(sockets).toHaveLength(2);
+    expect(sockets[0]!.headers['Idempotency-Key']).toBe(sockets[1]!.headers['Idempotency-Key']);
+  });
+
+  it('reports a terminal failure through the TTS error event exactly once', async () => {
+    const { createWebSocket } = fakeRouter((ws, frame) => {
+      if (frame['type'] === 'session.configure') {
+        ws.deliver({ type: 'error', error: { code: 'insufficient_credit', message: 'no credit', retryable: false } });
+      }
+    });
+    const tts = makeTts(createWebSocket);
+    const errors: unknown[] = [];
+    tts.on('error', (e: { error: unknown }) => errors.push(e.error));
+    try {
+      for await (const _ of tts.synthesize('hi', { maxRetry: 0, retryIntervalMs: 0, timeoutMs: 1000 })) void _;
+    } catch {
+      // A reader may also see the failure.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(errors).toHaveLength(1);
+    expect((errors[0] as APIError).retryable).toBe(false);
   });
 
   it('rejects a sample rate outside 8000 to 192000 or not a whole number, and requires language, routerUrl and apiKey', () => {
@@ -239,8 +320,11 @@ describe('SpekoTTS', () => {
       expect(() => makeTts(createWebSocket, { sampleRate })).toThrow(/sampleRate/);
     }
     expect(() => makeTts(createWebSocket, { language: '' })).toThrow(/language is required/);
-    expect(() => makeTts(createWebSocket, { routerUrl: '' })).toThrow(/routerUrl/);
-    expect(() => makeTts(createWebSocket, { apiKey: '' })).toThrow(/apiKey/);
+    for (const routerUrl of ['', 'http://', 'router.example.test']) {
+      expect(() => makeTts(createWebSocket, { routerUrl }), routerUrl).toThrow(/routerUrl must be/);
+    }
+    expect(() => makeTts(createWebSocket, { apiKey: 'sk_live_x' })).toThrow(/sk_speko_/);
+    expect(() => makeTts(createWebSocket, { routing: { mode: 'explict' } as never })).toThrow(/routing.mode/);
   });
 
   it('throws on stream(): it synthesizes one sentence per session', () => {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { initializeLogger } from '@livekit/agents';
+import { AudioFrame } from '@livekit/rtc-node';
 import { SpekoSTT, VERSION } from '../dist/index.js';
 
 const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
@@ -34,6 +35,8 @@ const stt = new SpekoSTT({
 });
 stt.on('error', () => {});
 const stream = stt.stream();
+// The socket opens once the first audio frame has arrived.
+stream.pushFrame(new AudioFrame(new Int16Array(160), 16000, 1, 160));
 const deadline = setTimeout(() => {
   throw new Error('Adapter version check did not finish');
 }, 2000);

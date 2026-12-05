@@ -12,11 +12,13 @@ the `next` dist-tag. Upgrading from 0.x: see [MIGRATION.md](./MIGRATION.md).
 
 ```sh
 npm install @spekoai/sdk@next @spekoai/adapter-livekit@next \
-            @livekit/agents @livekit/agents-plugin-silero @livekit/rtc-node
+            @livekit/agents@1.11.1 @livekit/agents-plugin-silero@1.11.1 @livekit/rtc-node@^1.2.2
 ```
 
-`@spekoai/sdk` (^1.0.0), `@livekit/agents` and `@livekit/rtc-node` are peer
-dependencies, so you control the versions you run against. Node 22 or newer.
+The peers are `@spekoai/sdk` ^1.0.0, `@livekit/agents` >=1.9.1 <2 and
+`@livekit/rtc-node` ^1.1.0, so you control the versions you run against (keep
+`@livekit/agents`, its plugins and `@livekit/rtc-node` at a set LiveKit
+releases together; CI runs 1.11.1). Node 22 or newer.
 
 ## Usage
 
@@ -132,11 +134,20 @@ const spekoTTS = new tts.StreamAdapter(
 - **Keys and hosts.** Every call goes to the router with your `sk_speko_` key:
   the LLM and batch STT through `speko`, and the TTS and streaming STT
   sockets with the `routerUrl` and `apiKey` you pass. Nothing goes to the cell.
+  The sockets refuse, at construction, a `routerUrl` that is not an absolute
+  http(s) URL and a key without the `sk_speko_` prefix.
+- **No double runs.** Each LLM turn and each TTS sentence keeps one
+  `Idempotency-Key` across LiveKit's retries, so a retry the router already
+  admitted is refused rather than run and billed twice. Once text, a tool call
+  or audio has reached LiveKit, a failure is not retried at all. Tool calls are
+  handed to LiveKit only when the response completes.
 - **STT keywords** (at most 100 terms of at most 64 characters) are sent on the
   streaming session only. The router takes no STT options on batch
   transcription, so `keywords` with batch STT throws at construction.
 - **STT input.** Mono 16-bit PCM at the rate of the LiveKit frames; the
-  streaming session declares that rate in `session.configure`.
+  streaming session declares that rate in `session.configure`, so the socket
+  opens when the first frame arrives. An interim final (part of a long segment)
+  is emitted as a final transcript without ending the turn.
 - **STT resilience.** A dropped socket reconnects with jittered backoff as a
   new router session. Close codes 4400, 4401 and 1008, and a router `error`
   frame with `retryable: false`, end the stream at once; giving up emits a
@@ -146,9 +157,9 @@ const spekoTTS = new tts.StreamAdapter(
   final transcript.
 - **TTS output.** 16-bit mono PCM at `ttsOptions.sampleRate` (8000 to 192000,
   default 24000), queued in 20 ms frames as the router streams it. The router
-  returns exactly that format, so nothing is decoded or resampled. A failure
-  before any audio is retried by LiveKit when the router says it may be; once
-  audio has played the sentence is not retried, so it is never said twice.
+  returns exactly that format, so nothing is decoded or resampled. Each
+  sentence's session closes only after its `utterance.done`, so a barge-in
+  can still cancel it (`input.cancel`).
 - **LLM.** `max_output_tokens` defaults to 1024 (`llm.maxTokens`). The router
   has no tool choice or parallel-call switch, so LiveKit's `toolChoice` and
   `parallelToolCalls` are not sent. Tools passed to `createSpekoComponents`
