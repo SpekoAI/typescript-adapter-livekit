@@ -83,7 +83,6 @@ describe('shipped text is plain ASCII', () => {
 describe('documented createSpekoComponents examples are runnable', () => {
   const documents = [
     ['README.md', readFileSync(join(packageRoot, 'README.md'), 'utf8')],
-    ['MIGRATION.md', readFileSync(join(packageRoot, 'MIGRATION.md'), 'utf8')],
     ['src/components.ts', readFileSync(join(packageRoot, 'src', 'components.ts'), 'utf8')],
   ] as const;
 

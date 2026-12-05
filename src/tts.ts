@@ -148,194 +148,226 @@ export class SpekoTTSChunkedStream extends tts.ChunkedStream {
   }
 
   protected async run(): Promise<void> {
-    const progress = { audioQueued: false };
+    const logger = log();
+    const requestId = globalThis.crypto.randomUUID();
+    const t0 = Date.now();
+    const { language, voice, sessionId } = this.#options;
+    logger.info(
+      { requestId, sessionId, textLength: this.inputText.length, voice, language, sampleRate: this.#sampleRate },
+      '[SpekoTTS] synthesize:start',
+    );
+    // One frame is held back so the last can be marked `final`.
+    let held: AudioFrame | undefined;
+    let frameCount = 0;
     try {
-      await this.#synthesize(progress);
+      const { route } = await streamSentence({
+        options: this.#options,
+        sampleRate: this.#sampleRate,
+        text: this.inputText,
+        requestId,
+        signal: this.abortSignal,
+        onFrames: (frames) => {
+          for (const frame of frames) {
+            if (held !== undefined) this.queue.put({ requestId, segmentId: requestId, frame: held, final: false });
+            held = frame;
+            frameCount += 1;
+          }
+        },
+      });
+      if (held !== undefined) this.queue.put({ requestId, segmentId: requestId, frame: held, final: true });
+      logger.info({ requestId, sessionId, elapsedMs: Date.now() - t0, frameCount, route }, '[SpekoTTS] synthesize:done');
     } catch (err) {
       // A barge-in aborts the in-flight synthesis: a normal user action, not a
       // provider fault, so return instead of surfacing an error.
       if (this.abortSignal?.aborted || isAbortError(err)) {
-        log().info('[SpekoTTS] synthesize:aborted (barge-in)');
+        logger.info('[SpekoTTS] synthesize:aborted (barge-in)');
         return;
       }
-      const error = toFrameworkApiError(err);
-      // A retry synthesizes the sentence from its start: once some of it has
-      // played, retrying would say it twice.
-      if (progress.audioQueued && error.retryable) {
-        throw new APIError(`${error.message} (after audio started; not retried)`, { retryable: false });
-      }
-      throw error;
+      logger.error(
+        { requestId, elapsedMs: Date.now() - t0, frameCount, error: err instanceof Error ? err.message : String(err) },
+        '[SpekoTTS] synthesize:error',
+      );
+      throw ttsFailure(err, frameCount > 0);
     }
   }
+}
 
-  async #synthesize(progress: { audioQueued: boolean }): Promise<void> {
-    const logger = log();
-    const requestId = globalThis.crypto.randomUUID();
-    const t0 = Date.now();
-    const { routerUrl, apiKey, language, routing, voice, providerOptions, sessionId } = this.#options;
-    const sampleRate = this.#sampleRate;
-    logger.info(
-      { requestId, sessionId, textLength: this.inputText.length, voice, language, sampleRate },
-      '[SpekoTTS] synthesize:start',
+/**
+ * The framework error for a failed synthesis. A retry synthesizes the
+ * sentence from its start, so once some of it was queued for playback the
+ * failure is not retryable: retrying would say it twice.
+ * @internal
+ */
+export function ttsFailure(err: unknown, audioQueued: boolean): APIError {
+  const error = toFrameworkApiError(err);
+  if (audioQueued && error.retryable) {
+    return new APIError(`${error.message} (after audio started; not retried)`, { retryable: false });
+  }
+  return error;
+}
+
+interface StreamSentenceArgs {
+  options: SpekoTTSOptions;
+  sampleRate: number;
+  text: string;
+  /** Sent as the upgrade's Idempotency-Key. */
+  requestId: string;
+  signal?: AbortSignal;
+  /** Receives 20 ms PCM frames as the router streams them. */
+  onFrames: (frames: AudioFrame[]) => void;
+}
+
+/**
+ * One router `/v1/tts/stream` session for one sentence: `session.configure`,
+ * then the text as one committed utterance after `session.ready`, then
+ * `session.close`. Resolves on `session.closed` with the route; rejects with
+ * an `APIError` (the router's `retryable` verdict on an error frame), or an
+ * AbortError when `signal` aborts.
+ * @internal
+ */
+export async function streamSentence(args: StreamSentenceArgs): Promise<{ route: unknown }> {
+  const { options, sampleRate, text, requestId, signal, onFrames } = args;
+  const { routerUrl, apiKey, language, routing, voice, providerOptions } = options;
+  const createWebSocket = options.createWebSocket ?? defaultCreateWebSocket;
+  const ws = createWebSocket(routerWsUrl(routerUrl, '/v1/tts/stream'), {
+    Authorization: `Bearer ${apiKey}`,
+    'User-Agent': USER_AGENT,
+    // Required on the upgrade; one session per sentence, so one key each.
+    'Idempotency-Key': requestId,
+  });
+  ws.binaryType = 'arraybuffer';
+
+  const bstream = new AudioByteStream(sampleRate, NUM_CHANNELS, Math.round(sampleRate / 50));
+  let frameCount = 0;
+  const emit = (frames: AudioFrame[]) => {
+    if (frames.length === 0) return;
+    frameCount += frames.length;
+    onFrames(frames);
+  };
+  let route: unknown;
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(openTimer);
+      signal?.removeEventListener('abort', onAbort);
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+      if (err) reject(err);
+      else resolve();
+    };
+    const onAbort = () => {
+      try {
+        if (ws.readyState === WS_OPEN) ws.send(JSON.stringify({ type: 'input.cancel' }));
+      } catch {
+        // ignore
+      }
+      finish(new DOMException('SpekoTTS synthesis aborted', 'AbortError'));
+    };
+    const openTimer = setTimeout(
+      () =>
+        finish(
+          new APIConnectionError({ message: `SpekoTTS: the router socket did not open within ${OPEN_TIMEOUT_MS}ms` }),
+        ),
+      OPEN_TIMEOUT_MS,
     );
+    unrefTimer(openTimer);
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
 
-    const createWebSocket = this.#options.createWebSocket ?? defaultCreateWebSocket;
-    const ws = createWebSocket(routerWsUrl(routerUrl, '/v1/tts/stream'), {
-      Authorization: `Bearer ${apiKey}`,
-      'User-Agent': USER_AGENT,
-      // Required on the upgrade; one session per sentence, so one key each.
-      'Idempotency-Key': requestId,
-    });
-    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => {
+      clearTimeout(openTimer);
+      ws.send(
+        JSON.stringify({
+          type: 'session.configure',
+          audio: { encoding: 'pcm_s16le', sample_rate_hz: sampleRate, channels: NUM_CHANNELS },
+          language,
+          ...(routing !== undefined && { routing: routingWire(routing) }),
+          ...(voice !== undefined && { voice }),
+          ...(providerOptions !== undefined && { options: { provider_options: providerOptions } }),
+        }),
+      );
+    };
 
-    // 20 ms frames; one is held back so the last can be marked `final`.
-    const bstream = new AudioByteStream(sampleRate, NUM_CHANNELS, Math.round(sampleRate / 50));
-    let held: AudioFrame | undefined;
-    let frameCount = 0;
-    const queueFrames = (frames: AudioFrame[]) => {
-      for (const frame of frames) {
-        if (held !== undefined) this.queue.put({ requestId, segmentId: requestId, frame: held, final: false });
-        held = frame;
-        frameCount += 1;
-        progress.audioQueued = true;
+    ws.onmessage = (evt: MessageEvent) => {
+      const data: unknown = evt.data;
+      if (typeof data !== 'string') {
+        if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) emit(bstream.write(data));
+        return;
+      }
+      let frame: Record<string, unknown>;
+      try {
+        frame = JSON.parse(data) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      switch (frame['type']) {
+        case 'session.ready': {
+          route = frame['route'];
+          const audio = frame['audio'] as { encoding?: string; sample_rate_hz?: number; channels?: number } | undefined;
+          // A server that reports the format must report the one asked for.
+          if (
+            audio !== undefined &&
+            (audio.encoding !== 'pcm_s16le' || audio.sample_rate_hz !== sampleRate || audio.channels !== NUM_CHANNELS)
+          ) {
+            finish(
+              new APIError(`SpekoTTS: the router would send ${JSON.stringify(audio)}, not the requested format`, {
+                retryable: false,
+              }),
+            );
+            return;
+          }
+          ws.send(JSON.stringify({ type: 'input.append', text }));
+          ws.send(JSON.stringify({ type: 'input.commit' }));
+          // The router finishes the utterance, then ends with session.closed.
+          ws.send(JSON.stringify({ type: 'session.close' }));
+          return;
+        }
+        case 'session.closed':
+          emit(bstream.flush());
+          finish();
+          return;
+        case 'error': {
+          const body = (frame['error'] ?? {}) as RouterErrorBody;
+          const message = `SpekoTTS: router error ${body.code ?? 'unknown'}: ${body.message ?? 'no message'}`;
+          finish(new APIError(message, { retryable: body.retryable ?? true }));
+          return;
+        }
+        default:
+          // utterance.started/timings/done and usage.updated: informational.
+          return;
       }
     };
-    let route: unknown;
 
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const abortSignal = this.abortSignal;
-      const finish = (err?: Error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(openTimer);
-        abortSignal?.removeEventListener('abort', onAbort);
-        ws.onopen = null;
-        ws.onmessage = null;
-        ws.onerror = null;
-        ws.onclose = null;
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-        if (err) reject(err);
-        else resolve();
-      };
-      const onAbort = () => {
-        try {
-          if (ws.readyState === WS_OPEN) ws.send(JSON.stringify({ type: 'input.cancel' }));
-        } catch {
-          // ignore
-        }
-        finish(new DOMException('SpekoTTS synthesis aborted', 'AbortError'));
-      };
-      const openTimer = setTimeout(
-        () =>
-          finish(
-            new APIConnectionError({
-              message: `SpekoTTS: the router socket did not open within ${OPEN_TIMEOUT_MS}ms`,
-            }),
-          ),
-        OPEN_TIMEOUT_MS,
-      );
-      unrefTimer(openTimer);
-      if (abortSignal?.aborted) {
-        onAbort();
+    ws.onerror = () => finish(new APIConnectionError({ message: 'SpekoTTS: router socket error' }));
+
+    ws.onclose = (evt: CloseEvent) => {
+      if (PERMANENT_WS_CLOSE_CODES.has(evt.code)) {
+        finish(new APIError(`SpekoTTS: router socket closed (code ${evt.code})`, { retryable: false }));
         return;
       }
-      abortSignal?.addEventListener('abort', onAbort, { once: true });
+      finish(
+        new APIConnectionError({ message: `SpekoTTS: router socket closed before session.closed (code ${evt.code})` }),
+      );
+    };
+  });
 
-      ws.onopen = () => {
-        clearTimeout(openTimer);
-        ws.send(
-          JSON.stringify({
-            type: 'session.configure',
-            audio: { encoding: 'pcm_s16le', sample_rate_hz: sampleRate, channels: NUM_CHANNELS },
-            language,
-            ...(routing !== undefined && { routing: routingWire(routing) }),
-            ...(voice !== undefined && { voice }),
-            ...(providerOptions !== undefined && { options: { provider_options: providerOptions } }),
-          }),
-        );
-      };
-
-      ws.onmessage = (evt: MessageEvent) => {
-        const data: unknown = evt.data;
-        if (typeof data !== 'string') {
-          if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) queueFrames(bstream.write(data));
-          return;
-        }
-        let frame: Record<string, unknown>;
-        try {
-          frame = JSON.parse(data) as Record<string, unknown>;
-        } catch {
-          return;
-        }
-        switch (frame['type']) {
-          case 'session.ready': {
-            route = frame['route'];
-            const audio = frame['audio'] as { encoding?: string; sample_rate_hz?: number; channels?: number } | undefined;
-            // A server that reports the format must report the one asked for.
-            if (
-              audio !== undefined &&
-              (audio.encoding !== 'pcm_s16le' || audio.sample_rate_hz !== sampleRate || audio.channels !== NUM_CHANNELS)
-            ) {
-              finish(
-                new APIError(`SpekoTTS: the router would send ${JSON.stringify(audio)}, not the requested format`, {
-                  retryable: false,
-                }),
-              );
-              return;
-            }
-            ws.send(JSON.stringify({ type: 'input.append', text: this.inputText }));
-            ws.send(JSON.stringify({ type: 'input.commit' }));
-            // The router finishes the utterance, then ends with session.closed.
-            ws.send(JSON.stringify({ type: 'session.close' }));
-            return;
-          }
-          case 'session.closed':
-            queueFrames(bstream.flush());
-            finish();
-            return;
-          case 'error': {
-            const body = (frame['error'] ?? {}) as RouterErrorBody;
-            const message = `SpekoTTS: router error ${body.code ?? 'unknown'}: ${body.message ?? 'no message'}`;
-            finish(new APIError(message, { retryable: body.retryable ?? true }));
-            return;
-          }
-          default:
-            // utterance.started/timings/done and usage.updated: informational.
-            return;
-        }
-      };
-
-      ws.onerror = () => finish(new APIConnectionError({ message: 'SpekoTTS: router socket error' }));
-
-      ws.onclose = (evt: CloseEvent) => {
-        if (PERMANENT_WS_CLOSE_CODES.has(evt.code)) {
-          finish(new APIError(`SpekoTTS: router socket closed (code ${evt.code})`, { retryable: false }));
-          return;
-        }
-        finish(
-          new APIConnectionError({
-            message: `SpekoTTS: router socket closed before session.closed (code ${evt.code})`,
-          }),
-        );
-      };
-    });
-
-    if (held === undefined) {
-      logger.error({ requestId }, '[SpekoTTS] synthesize:empty-frames');
-      // Empty audio is a transient provider glitch: retryable, so the framework
-      // re-requests (and auto routing can pick another provider).
-      throw new APIError('SpekoTTS: the router returned empty audio', { retryable: true });
-    }
-    this.queue.put({ requestId, segmentId: requestId, frame: held, final: true });
-
-    logger.info(
-      { requestId, sessionId, elapsedMs: Date.now() - t0, frameCount, route },
-      '[SpekoTTS] synthesize:done',
-    );
+  if (frameCount === 0) {
+    // Empty audio is a transient provider glitch: retryable, so the framework
+    // re-requests (and auto routing can pick another provider).
+    throw new APIError('SpekoTTS: the router returned empty audio', { retryable: true });
   }
+  return { route };
 }

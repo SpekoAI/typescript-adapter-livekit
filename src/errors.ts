@@ -262,8 +262,10 @@ export function toFrameworkApiError(err: unknown): APIError {
   // error envelope, kept on SpekoApiError). Its word beats any guess below.
   const routerRetryable = routerRetryableFlag(err);
   if (routerRetryable !== undefined) {
-    return status !== undefined
-      ? new APIStatusError({ message, options: { statusCode: status, retryable: routerRetryable, body } })
+    // APIStatusError forces retryable false on a 4xx, so a retryable verdict
+    // on any status is a plain APIError.
+    return status !== undefined && !routerRetryable
+      ? new APIStatusError({ message, options: { statusCode: status, retryable: false, body } })
       : new APIError(message, { retryable: routerRetryable, body });
   }
 

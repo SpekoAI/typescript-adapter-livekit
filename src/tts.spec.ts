@@ -2,7 +2,7 @@ import { APIError, initializeLogger } from '@livekit/agents';
 import type { AudioFrame } from '@livekit/rtc-node';
 import { describe, expect, it } from 'vitest';
 import type { WebSocketFactory } from './socket.js';
-import { SpekoTTS, type SpekoTTSOptions } from './tts.js';
+import { SpekoTTS, type SpekoTTSOptions, streamSentence, ttsFailure } from './tts.js';
 import { USER_AGENT } from './version.js';
 
 initializeLogger({ pretty: false, level: 'silent' });
@@ -95,17 +95,21 @@ async function collect(tts: SpekoTTS, text = 'hello there') {
   return out;
 }
 
-/** The error the framework surfaces for a failed synthesis. */
-async function failure(tts: SpekoTTS): Promise<unknown> {
-  const emitted: unknown[] = [];
-  tts.on('error', (event: { error: unknown }) => emitted.push(event.error));
-  const stream = tts.synthesize('hi', { maxRetry: 0, retryIntervalMs: 0, timeoutMs: 1000 });
-  try {
-    for await (const _ of stream) void _;
-  } catch {
-    // The framework may also rethrow the run error to the reader.
-  }
-  return emitted[0];
+/**
+ * The error one sentence's session fails with. (Driven below the framework:
+ * @livekit/agents 1.9 leaves a failed ChunkedStream's task rejection unhandled.)
+ */
+async function failure(createWebSocket: WebSocketFactory, extra: Partial<SpekoTTSOptions> = {}): Promise<unknown> {
+  return streamSentence({
+    options: { routerUrl: ROUTER, apiKey: 'sk_test', language: 'en', createWebSocket, ...extra },
+    sampleRate: extra.sampleRate ?? 24_000,
+    text: 'hi',
+    requestId: globalThis.crypto.randomUUID(),
+    onFrames: () => {},
+  }).then(
+    () => undefined,
+    (err: unknown) => err,
+  );
 }
 
 describe('SpekoTTS', () => {
@@ -176,7 +180,7 @@ describe('SpekoTTS', () => {
     const { createWebSocket } = fakeRouter(
       speaking([silentPcm(24_000, 20)], { audio: { encoding: 'pcm_s16le', sample_rate_hz: 16_000, channels: 1 } }),
     );
-    const err = await failure(makeTts(createWebSocket));
+    const err = await failure(createWebSocket);
     expect(err).toBeInstanceOf(APIError);
     expect((err as APIError).retryable).toBe(false);
   });
@@ -188,14 +192,14 @@ describe('SpekoTTS', () => {
           ws.deliver({ type: 'error', error: { code: 'no_route', message: 'none', retryable } });
         }
       });
-      const err = await failure(makeTts(createWebSocket));
+      const err = await failure(createWebSocket);
       expect(err).toBeInstanceOf(APIError);
       expect((err as APIError).retryable).toBe(retryable);
       expect((err as APIError).message).toMatch(/no_route/);
     }
   });
 
-  it('does not retry a failure once audio has been queued', async () => {
+  it('a drop after audio is retryable for the session, but not once audio was queued for playback', async () => {
     const { createWebSocket } = fakeRouter((ws, frame) => {
       if (frame['type'] === 'session.configure') ws.deliver({ type: 'session.ready', request_id: 'r', route: {} });
       if (frame['type'] === 'session.close') {
@@ -203,8 +207,10 @@ describe('SpekoTTS', () => {
         ws.onclose?.({ code: 1006 });
       }
     });
-    const err = await failure(makeTts(createWebSocket));
-    expect((err as APIError).retryable).toBe(false);
+    const err = await failure(createWebSocket);
+    expect((err as APIError).retryable).toBe(true);
+    expect(ttsFailure(err, true).retryable).toBe(false);
+    expect(ttsFailure(err, false).retryable).toBe(true);
   });
 
   it('a drop before any audio is retryable; a permanent close code is not', async () => {
@@ -215,14 +221,14 @@ describe('SpekoTTS', () => {
       const { createWebSocket } = fakeRouter((ws, frame) => {
         if (frame['type'] === 'session.configure') ws.onclose?.({ code });
       });
-      const err = await failure(makeTts(createWebSocket));
+      const err = await failure(createWebSocket);
       expect((err as APIError).retryable, String(code)).toBe(retryable);
     }
   });
 
   it('turns empty audio into a retryable APIError', async () => {
     const { createWebSocket } = fakeRouter(speaking([]));
-    const err = await failure(makeTts(createWebSocket));
+    const err = await failure(createWebSocket);
     expect(err).toBeInstanceOf(APIError);
     expect((err as APIError).retryable).toBe(true);
   });
