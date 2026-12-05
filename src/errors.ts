@@ -1,4 +1,5 @@
 import { APIConnectionError, APIError, APIStatusError, APITimeoutError } from '@livekit/agents';
+import { SpekoConfigError } from '@spekoai/sdk';
 
 /**
  * A coded adapter/gateway fault. The `code` is what {@link toFrameworkApiError}
@@ -51,6 +52,8 @@ const RETRYABLE_FAULT_CODES = new Set([
   'SERVER_ERROR', // 5xx upstream.
   'UPSTREAM_ERROR', // router-reported upstream provider fault.
   'WS_ERROR', // transient socket fault.
+  'STREAM_TRUNCATED', // the SDK saw a response stream end without its terminal event.
+  'STREAM_MALFORMED', // a garbled stream frame - re-issue the turn.
 ]);
 
 // Deterministic faults that retrying cannot fix - fail fast and deliberately.
@@ -198,6 +201,17 @@ function faultBody(code: string | undefined, status: number | undefined): object
   };
 }
 
+/** The router's `retryable` verdict on a SpekoApiError, read structurally. */
+function routerRetryableFlag(err: unknown): boolean | undefined {
+  if (typeof err !== 'object' || err === null) return undefined;
+  const name = readString(err, 'name');
+  if (name !== 'SpekoApiError' && name !== 'SpekoAuthError' && name !== 'SpekoRateLimitError') {
+    return undefined;
+  }
+  const retryable = (err as { retryable?: unknown }).retryable;
+  return typeof retryable === 'boolean' ? retryable : undefined;
+}
+
 /**
  * Translate ANY provider / SDK / network error into the framework's `APIError`
  * so the STT/LLM/TTS retry loop engages.
@@ -245,6 +259,17 @@ export function toFrameworkApiError(err: unknown): APIError {
   const message = withFaultContext(err instanceof Error ? err.message : String(err), code, status);
   const body = faultBody(code, status);
 
+  // The router says in each error whether a retry can help (`retryable` in its
+  // error envelope, kept on SpekoApiError). Its word beats any guess below.
+  const routerRetryable = routerRetryableFlag(err);
+  if (routerRetryable !== undefined) {
+    // APIStatusError forces retryable false on a 4xx, so a retryable verdict
+    // on any status is a plain APIError.
+    return status !== undefined && !routerRetryable
+      ? new APIStatusError({ message, options: { statusCode: status, retryable: false, body } })
+      : new APIError(message, { retryable: routerRetryable, body });
+  }
+
   if (isTimeout(chain)) {
     return new APITimeoutError({ message, options: { retryable: true } });
   }
@@ -269,4 +294,23 @@ export function toFrameworkApiError(err: unknown): APIError {
   }
 
   return new APIConnectionError({ message, options: { retryable: true } });
+}
+
+/**
+ * The framework error for a failed SDK call whose caller signal is still
+ * live. An `AbortError` then comes from the SDK's own request deadline
+ * (it calls a bare `abort()`), so it is a timeout, not an interruption.
+ * @internal
+ */
+export function sdkFailure(err: unknown): APIError {
+  // By name too: the client may come from another copy of the SDK.
+  if (err instanceof SpekoConfigError || (err instanceof Error && err.name === 'SpekoConfigError')) {
+    // A local misconfiguration fails every call the same way.
+    return new APIError(err.message, { retryable: false });
+  }
+  if (isAbortError(err)) {
+    const message = err instanceof Error ? err.message : String(err);
+    return new APITimeoutError({ message: `Speko: the request deadline passed (${message})`, options: { retryable: true } });
+  }
+  return toFrameworkApiError(err);
 }

@@ -222,3 +222,25 @@ describe('toFrameworkApiError', () => {
     expect(toFrameworkApiError(err)).toBeInstanceOf(APIError);
   });
 });
+
+describe("toFrameworkApiError and the router's retryable flag", () => {
+  it('honours retryable:false on a status the framework would retry', () => {
+    const out = toFrameworkApiError(
+      new SpekoApiError('no route', 503, 'no_route', { retryable: false }),
+    );
+    expect(out).toBeInstanceOf(APIStatusError);
+    expect(out.retryable).toBe(false);
+  });
+
+  it('honours retryable:true on a status the framework would not retry', () => {
+    const out = toFrameworkApiError(
+      new SpekoApiError('provider busy', 409, 'provider_busy', { retryable: true }),
+    );
+    expect(out.retryable).toBe(true);
+  });
+
+  it('treats a truncated or malformed response stream as retryable', () => {
+    expect(toFrameworkApiError(new SpekoApiError('cut', 200, 'STREAM_TRUNCATED')).retryable).toBe(true);
+    expect(toFrameworkApiError(new SpekoApiError('garbled', 200, 'STREAM_MALFORMED')).retryable).toBe(true);
+  });
+});

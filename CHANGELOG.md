@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.0.0
+
+Built on `@spekoai/sdk` 1.x and the router API. Breaking; see MIGRATION.md.
+
+- STT streams over the router's `GET /v1/stt/stream` (`session.configure`,
+  raw PCM after `session.ready`, `transcript.delta`/`transcript.final`, a new
+  `Idempotency-Key` per connection). Batch STT uses
+  `speko.transcribe` (`POST /v1/stt/transcriptions`).
+- LLM streams `POST /v1/llm/responses` through `speko.completeStream`, with
+  function tools.
+- TTS streams over the router's `GET /v1/tts/stream`, one session per
+  sentence: 16-bit mono PCM at the advertised rate, queued as it arrives;
+  no decoding or resampling.
+- Routing per stage follows the router's `routing` object
+  (`auto` with objective and allow/deny providers, or `explicit`).
+- `intent`, `constraints`, `sttBaseUrl`/`sttApiKey` and registered tools
+  are removed; `language`, `routing`, `routerUrl` and `apiKey` replace them.
+- The router's `retryable` flag decides LiveKit retries.
+- Peer `@spekoai/sdk` is `^1.0.0` (was a monorepo `workspace:` range);
+  peers `@livekit/agents` >=1.9.1 <2 and `@livekit/rtc-node` ^1.1.
+- One Idempotency-Key per LLM turn and per TTS sentence across retries; no
+  retry once output reached LiveKit; tool calls handed over on completion.
+- The repo has its own CI; releases publish under the `next` dist-tag.
+
 ## 0.1.5
 
 ### Fixes

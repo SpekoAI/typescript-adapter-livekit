@@ -1,10 +1,9 @@
-import { initializeLogger, stt } from '@livekit/agents';
+import { APITimeoutError, initializeLogger, stt } from '@livekit/agents';
 import { AudioFrame } from '@livekit/rtc-node';
 import type { Speko, TranscribeOptions, TranscribeResult } from '@spekoai/sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseWav } from './audio.js';
 import {
-  buildStreamingWavHeader,
   buildSttErrorEvent,
   DEFAULT_RECONNECT_POLICY,
   reconnectBackoffMs,
@@ -12,28 +11,29 @@ import {
   SpekoSTT,
   type WebSocketFactory,
 } from './stt.js';
+import { USER_AGENT } from './version.js';
 
-function makeFakeSpeko(result: TranscribeResult): {
-  speko: Speko;
-  transcribe: ReturnType<typeof vi.fn>;
-} {
-  const transcribe = vi.fn<
-    (
-      audio: Uint8Array,
-      options: TranscribeOptions,
-      abortSignal?: AbortSignal,
-    ) => Promise<TranscribeResult>
-  >(async () => result);
+const ROUTER = 'https://router.example.test';
+const KEY = 'sk_speko_test';
+
+function transcribeResult(overrides: Partial<TranscribeResult> = {}): TranscribeResult {
   return {
-    speko: {
-      transcribe,
-      synthesize: vi.fn(),
-      complete: vi.fn(),
-      sessions: {} as unknown as Speko['sessions'],
-      usage: {} as unknown as Speko['usage'],
-    } as unknown as Speko,
-    transcribe,
+    text: 'hello world',
+    segments: [
+      { text: 'hello', start_ms: 100, end_ms: 400 },
+      { text: 'world', start_ms: 400, end_ms: 900 },
+    ],
+    route: { provider: 'deepgram', model: 'nova-3', region: 'us', attempt_id: 'att_1' },
+    usage: { duration_ms: 1000 },
+    ...overrides,
   };
+}
+
+function makeFakeSpeko(result: TranscribeResult = transcribeResult()) {
+  const transcribe = vi.fn<(audio: Uint8Array, options: TranscribeOptions) => Promise<TranscribeResult>>(
+    async () => result,
+  );
+  return { speko: { transcribe } as unknown as Speko, transcribe };
 }
 
 function makeFrame(sampleRate = 16000): AudioFrame {
@@ -41,208 +41,114 @@ function makeFrame(sampleRate = 16000): AudioFrame {
   return new AudioFrame(samples, sampleRate, 1, samples.length);
 }
 
-describe('SpekoSTT', () => {
-  it('forwards WAV bytes and intent to speko.transcribe', async () => {
-    const { speko, transcribe } = makeFakeSpeko({
-      text: 'hello world',
-      provider: 'deepgram',
-      model: 'nova-3',
-      confidence: 0.91,
-      failoverCount: 0,
-      scoresRunId: null,
-    });
+/** 100 ms of 16 kHz mono silence. */
+function speechFrame(): AudioFrame {
+  return new AudioFrame(new Int16Array(1600), 16_000, 1, 1600);
+}
 
-    const sttInstance = new SpekoSTT({
+/** Calls a protected method the framework normally drives. */
+function recognize(sttImpl: SpekoSTT, frame: AudioFrame, signal?: AbortSignal): Promise<stt.SpeechEvent> {
+  return (
+    sttImpl as unknown as { _recognize(f: AudioFrame, s?: AbortSignal): Promise<stt.SpeechEvent> }
+  )._recognize(frame, signal);
+}
+
+describe('SpekoSTT batch', () => {
+  beforeEach(() => initializeLogger({ pretty: false, level: 'silent' }));
+
+  it('uploads one WAV with the language and routing, and maps segments to times', async () => {
+    const { speko, transcribe } = makeFakeSpeko();
+    const sttImpl = new SpekoSTT({
       speko,
-      intent: { language: 'en-US', optimizeFor: 'accuracy' },
+      language: 'es-MX',
+      routing: { mode: 'explicit', provider: 'deepgram', model: 'nova-3' },
     });
+    expect(sttImpl.capabilities.streaming).toBe(false);
 
-    const event = await sttInstance.recognize(makeFrame());
+    const event = await recognize(sttImpl, makeFrame());
 
-    expect(transcribe).toHaveBeenCalledOnce();
-    const call = transcribe.mock.calls[0];
-    if (!call) throw new Error('expected transcribe to be called');
-    const [audioArg, optionsArg] = call;
-    expect(optionsArg).toMatchObject({
-      language: 'en-US',
-      optimizeFor: 'accuracy',
-      contentType: 'audio/wav',
+    expect(transcribe).toHaveBeenCalledTimes(1);
+    const [wav, options] = transcribe.mock.calls[0]!;
+    expect(parseWav(wav).sampleRate).toBe(16000);
+    expect(options).toEqual({
+      language: 'es-MX',
+      routing: { mode: 'explicit', provider: 'deepgram', model: 'nova-3' },
     });
-
-    const { sampleRate, channels } = parseWav(audioArg);
-    expect(sampleRate).toBe(16000);
-    expect(channels).toBe(1);
-
     expect(event.type).toBe(stt.SpeechEventType.FINAL_TRANSCRIPT);
-    const [alt] = event.alternatives ?? [];
-    expect(alt?.text).toBe('hello world');
-    expect(alt?.confidence).toBe(0.91);
-    expect(alt?.language).toBe('en-US');
+    expect(event.alternatives?.[0]).toMatchObject({ text: 'hello world', startTime: 0.1, endTime: 0.9, confidence: 1 });
   });
 
-  it('defaults confidence to 1 when the proxy omits it', async () => {
-    const { speko } = makeFakeSpeko({
-      text: 'x',
-      provider: 'deepgram',
-      model: 'nova-3',
-      confidence: null,
-      failoverCount: 0,
-      scoresRunId: null,
-    });
-    const sttInstance = new SpekoSTT({
-      speko,
-      intent: { language: 'en' },
-    });
-    const event = await sttInstance.recognize(makeFrame());
-    expect(event.alternatives?.[0]?.confidence).toBe(1);
+  it('reports 0/0 times when the router returns no segments', async () => {
+    const { speko } = makeFakeSpeko(transcribeResult({ segments: undefined }));
+    const event = await recognize(new SpekoSTT({ speko, language: 'en' }), makeFrame());
+    expect(event.alternatives?.[0]).toMatchObject({ startTime: 0, endTime: 0 });
   });
 
-  it('forwards the abort signal into speko.transcribe', async () => {
-    const { speko, transcribe } = makeFakeSpeko({
-      text: 'x',
-      provider: 'deepgram',
-      model: 'nova-3',
-      confidence: 1,
-      failoverCount: 0,
-      scoresRunId: null,
-    });
-    const sttInstance = new SpekoSTT({
-      speko,
-      intent: { language: 'en' },
-    });
+  it('forwards the abort signal', async () => {
+    const { speko, transcribe } = makeFakeSpeko();
     const controller = new AbortController();
-    await sttInstance.recognize(makeFrame(), controller.signal);
-    const call = transcribe.mock.calls[0];
-    if (!call) throw new Error('expected transcribe to be called');
-    expect(call[2]).toBe(controller.signal);
+    await recognize(new SpekoSTT({ speko, language: 'en' }), makeFrame(), controller.signal);
+    expect(transcribe.mock.calls[0]![1].signal).toBe(controller.signal);
   });
 
-  it('omits optimizeFor from the options when the intent does not set it', async () => {
-    const { speko, transcribe } = makeFakeSpeko({
-      text: 'x',
-      provider: 'deepgram',
-      model: 'nova-3',
-      confidence: 1,
-      failoverCount: 0,
-      scoresRunId: null,
-    });
-    const sttInstance = new SpekoSTT({
-      speko,
-      intent: { language: 'en' },
-    });
-    await sttInstance.recognize(makeFrame());
-    const call = transcribe.mock.calls[0];
-    if (!call) throw new Error('expected transcribe to be called');
-    expect(call[1]).not.toHaveProperty('optimizeFor');
+  it('classifies an SDK deadline under a live signal as a timeout and reports it as a recoverable STT error', async () => {
+    const { speko, transcribe } = makeFakeSpeko();
+    transcribe.mockRejectedValueOnce(new DOMException('This operation was aborted', 'AbortError'));
+    const sttImpl = new SpekoSTT({ speko, language: 'en' });
+    const errors: { error: Error; recoverable: boolean }[] = [];
+    sttImpl.on('error', (e) => errors.push(e));
+    const err = await recognize(sttImpl, makeFrame(), new AbortController().signal).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(APITimeoutError);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]!.error).toBe(err);
+    expect(errors[0]!.recoverable).toBe(true);
+  });
+
+  it('refuses keywords, which the router takes only on streaming', () => {
+    const { speko } = makeFakeSpeko();
+    expect(() => new SpekoSTT({ speko, language: 'en', keywords: ['Speko'] })).toThrow(/keywords need streaming/);
+    expect(() => new SpekoSTT({ speko, language: 'en', keywords: [] })).not.toThrow();
   });
 
   it('throws a clear error when stream() is called directly', () => {
-    const { speko } = makeFakeSpeko({
-      text: '',
-      provider: 'deepgram',
-      model: 'nova-3',
-      confidence: 1,
-      failoverCount: 0,
-      scoresRunId: null,
-    });
-    const sttInstance = new SpekoSTT({
-      speko,
-      intent: { language: 'en' },
-    });
-    expect(() => sttInstance.stream()).toThrow(/StreamAdapter/);
+    const { speko } = makeFakeSpeko();
+    expect(() => new SpekoSTT({ speko, language: 'en' }).stream()).toThrow(/StreamAdapter/);
   });
 
-  it('rejects an invalid intent at construction time', () => {
-    const { speko } = makeFakeSpeko({
-      text: '',
-      provider: 'deepgram',
-      model: 'nova-3',
-      confidence: 1,
-      failoverCount: 0,
-      scoresRunId: null,
-    });
+  it('requires a language', () => {
+    const { speko } = makeFakeSpeko();
+    expect(() => new SpekoSTT({ speko, language: '' })).toThrow(/language is required/);
+  });
+});
+
+describe('SpekoSTT streaming construction', () => {
+  beforeEach(() => initializeLogger({ pretty: false, level: 'silent' }));
+
+  it('declares streaming with interim results and no word alignment', () => {
+    const { speko } = makeFakeSpeko();
+    const sttImpl = new SpekoSTT({ speko, language: 'en', streaming: true, routerUrl: ROUTER, apiKey: KEY });
+    expect(sttImpl.capabilities).toMatchObject({ streaming: true, interimResults: true, alignedTranscript: false });
+  });
+
+  it('refuses a router host or key the socket must not use, and an unknown routing mode', () => {
+    const { speko } = makeFakeSpeko();
+    const base = { speko, language: 'en', streaming: true as const };
+    for (const routerUrl of ['http://', 'router.example.test', 'ftp://router.example.test', 'https:///relay', 'https:/\\relay', 'https:\t//relay', 'https://router.example.test\n']) {
+      expect(() => new SpekoSTT({ ...base, routerUrl, apiKey: KEY }), routerUrl).toThrow(/routerUrl must be/);
+    }
+    expect(() => new SpekoSTT({ ...base, routerUrl: ROUTER, apiKey: 'sk_live_x' })).toThrow(/sk_speko_/);
     expect(
-      () =>
-        new SpekoSTT({
-          speko,
-          intent: {
-            language: '' as unknown as string,
-          },
-        }),
-    ).toThrow(/language/);
-  });
-});
-
-describe('SpekoSTT streaming mode', () => {
-  const base = { language: 'en' };
-
-  it('batch mode declares streaming: false', () => {
-    const { speko } = makeFakeSpeko({
-      text: '',
-      provider: 'deepgram',
-      model: 'nova-3',
-      confidence: 1,
-      failoverCount: 0,
-      scoresRunId: null,
-    });
-    const instance = new SpekoSTT({ speko, intent: base });
-    expect(instance.capabilities.streaming).toBe(false);
+      () => new SpekoSTT({ ...base, routerUrl: ROUTER, apiKey: KEY, routing: { mode: 'explict' } as never }),
+    ).toThrow(/routing.mode/);
+    expect(() => new SpekoSTT({ speko, language: 'en', routing: { mode: 'explicit' } as never })).toThrow(
+      /needs a model/,
+    );
   });
 
-  it('streaming mode declares streaming: true', () => {
-    const { speko } = makeFakeSpeko({
-      text: '',
-      provider: 'deepgram',
-      model: 'nova-3',
-      confidence: 1,
-      failoverCount: 0,
-      scoresRunId: null,
-    });
-    const instance = new SpekoSTT({
-      speko,
-      intent: base,
-      streaming: true,
-      baseUrl: 'https://api.speko.dev',
-      apiKey: 'sk-test',
-    });
-    expect(instance.capabilities.streaming).toBe(true);
-  });
-
-  it('rejects streaming without baseUrl/apiKey', () => {
-    const { speko } = makeFakeSpeko({
-      text: '',
-      provider: 'deepgram',
-      model: 'nova-3',
-      confidence: 1,
-      failoverCount: 0,
-      scoresRunId: null,
-    });
-    expect(() => new SpekoSTT({ speko, intent: base, streaming: true })).toThrow(/baseUrl|apiKey/);
-  });
-});
-
-describe('buildStreamingWavHeader', () => {
-  it('writes a 44-byte PCM16 header with streaming-sentinel sizes', () => {
-    const header = buildStreamingWavHeader(16000, 1);
-    expect(header.byteLength).toBe(44);
-    const view = new DataView(header.buffer);
-    expect(String.fromCharCode(...header.slice(0, 4))).toBe('RIFF');
-    expect(String.fromCharCode(...header.slice(8, 12))).toBe('WAVE');
-    expect(view.getUint16(20, true)).toBe(1); // PCM
-    expect(view.getUint16(22, true)).toBe(1); // channels
-    expect(view.getUint32(24, true)).toBe(16000); // sample rate
-    expect(view.getUint32(28, true)).toBe(32000); // byte rate
-    expect(view.getUint16(32, true)).toBe(2); // block align
-    expect(view.getUint16(34, true)).toBe(16); // bits/sample
-    expect(view.getUint32(4, true)).toBe(0xffffffff);
-    expect(view.getUint32(40, true)).toBe(0xffffffff);
-  });
-
-  it('scales byteRate and blockAlign with channels', () => {
-    const header = buildStreamingWavHeader(48000, 2);
-    const view = new DataView(header.buffer);
-    expect(view.getUint32(28, true)).toBe(192000);
-    expect(view.getUint16(32, true)).toBe(4);
+  it('requires routerUrl and apiKey', () => {
+    const { speko } = makeFakeSpeko();
+    expect(() => new SpekoSTT({ speko, language: 'en', streaming: true, apiKey: KEY })).toThrow(/routerUrl/);
+    expect(() => new SpekoSTT({ speko, language: 'en', streaming: true, routerUrl: ROUTER })).toThrow(/apiKey/);
   });
 });
 
@@ -250,7 +156,6 @@ describe('reconnectBackoffMs', () => {
   const policy = { baseDelayMs: 250, maxDelayMs: 5000 };
 
   it('grows exponentially and stays within the full-jitter band [exp/2, exp]', () => {
-    // attempt 1 → exp 250 → [125, 250]; attempt 3 → exp 1000 → [500, 1000].
     expect(reconnectBackoffMs(1, policy, () => 0)).toBe(125);
     expect(reconnectBackoffMs(1, policy, () => 1)).toBe(250);
     expect(reconnectBackoffMs(3, policy, () => 0)).toBe(500);
@@ -258,84 +163,108 @@ describe('reconnectBackoffMs', () => {
   });
 
   it('caps at maxDelayMs no matter how high the attempt count', () => {
-    // exp would be astronomically large; it must clamp to the ceiling.
-    expect(reconnectBackoffMs(40, policy, () => 1)).toBe(5000);
-    expect(reconnectBackoffMs(40, policy, () => 0)).toBe(2500);
-  });
-
-  it('never returns a delay below half the base or above the ceiling for any rng', () => {
-    for (let attempt = 1; attempt <= 20; attempt++) {
-      const v = reconnectBackoffMs(attempt, policy, () => Math.random());
-      expect(v).toBeGreaterThanOrEqual(policy.baseDelayMs / 2);
-      expect(v).toBeLessThanOrEqual(policy.maxDelayMs);
-    }
+    expect(reconnectBackoffMs(50, policy, () => 1)).toBe(5000);
   });
 });
 
 describe('buildSttErrorEvent', () => {
   it('builds a recoverable:false stt_error event the AgentSession can observe', () => {
-    const err = new Error('boom');
-    const ev = buildSttErrorEvent('speko.SpeechStream', err);
-    expect(ev.type).toBe('stt_error');
-    expect(ev.recoverable).toBe(false);
-    expect(ev.label).toBe('speko.SpeechStream');
-    expect(ev.error).toBe(err);
-    expect(typeof ev.timestamp).toBe('number');
+    const error = new Error('gone');
+    const event = buildSttErrorEvent('speko.SpeechStream', error);
+    expect(event).toMatchObject({ type: 'stt_error', label: 'speko.SpeechStream', error, recoverable: false });
+    expect(Number.isFinite(event.timestamp)).toBe(true);
   });
 });
 
-describe('SpekoSpeechStream reconnect resilience', () => {
-  const base = { language: 'en' };
-  // Tiny delays so the reconnect/backoff loop runs fast; huge healthyMs so a
-  // fast failure storm never resets the budget; short openTimeout never trips
-  // because the fakes close on the next tick.
-  const fastReconnect = {
-    baseDelayMs: 1,
-    maxDelayMs: 2,
-    maxConsecutive: 2,
-    healthyMs: 1_000_000,
-    openTimeoutMs: 50,
+// --- streaming socket ---------------------------------------------------------
+
+interface FakeSocket {
+  url: string;
+  headers: Record<string, string>;
+  binaryType: string;
+  readyState: number;
+  /** Text frames the stream sent, parsed. */
+  texts: Record<string, unknown>[];
+  /** Binary audio frames the stream sent. */
+  audio: Uint8Array[];
+  send(data: unknown): void;
+  close(): void;
+  onopen: ((ev?: unknown) => void) | null;
+  onmessage: ((ev: { data: unknown }) => void) | null;
+  onerror: ((ev?: unknown) => void) | null;
+  onclose: ((ev: { code: number; reason?: string }) => void) | null;
+  /** Open the socket (next tick). */
+  open(): void;
+  /** Deliver a router frame. */
+  deliver(frame: object): void;
+}
+
+function fakeSocket(url: string, headers: Record<string, string>): FakeSocket {
+  const ws: FakeSocket = {
+    url,
+    headers,
+    binaryType: 'blob',
+    readyState: 0,
+    texts: [],
+    audio: [],
+    send(data) {
+      if (typeof data === 'string') ws.texts.push(JSON.parse(data) as Record<string, unknown>);
+      else ws.audio.push(data as Uint8Array);
+    },
+    close() {},
+    onopen: null,
+    onmessage: null,
+    onerror: null,
+    onclose: null,
+    open() {
+      ws.readyState = 1;
+      ws.onopen?.();
+    },
+    deliver(frame) {
+      ws.onmessage?.({ data: JSON.stringify(frame) });
+    },
   };
+  return ws;
+}
 
-  // Plain object that structurally satisfies the WHATWG WebSocket surface the
-  // stream drives; cast to WebSocket at the factory boundary.
-  function fakeWs() {
-    return {
-      binaryType: 'blob',
-      readyState: 0,
-      send: () => {},
-      close: () => {},
-      onopen: null as ((ev?: unknown) => void) | null,
-      onmessage: null as ((ev: { data: unknown }) => void) | null,
-      onerror: null as ((ev?: unknown) => void) | null,
-      onclose: null as ((ev: { code: number; reason?: string }) => void) | null,
-    };
-  }
+/** A factory that records every socket and runs `script` on each, by attempt number. */
+function scriptedFactory(script: (ws: FakeSocket, attempt: number) => void) {
+  const sockets: FakeSocket[] = [];
+  const createWebSocket: WebSocketFactory = (url, headers) => {
+    const ws = fakeSocket(url, headers);
+    sockets.push(ws);
+    const attempt = sockets.length;
+    setTimeout(() => script(ws, attempt), 0);
+    return ws as unknown as WebSocket;
+  };
+  return { sockets, createWebSocket };
+}
 
-  function makeStreamingStt() {
-    const { speko } = makeFakeSpeko({
-      text: '',
-      provider: 'deepgram',
-      model: 'nova-3',
-      confidence: 1,
-      failoverCount: 0,
-      scoresRunId: null,
-    });
-    return new SpekoSTT({
-      speko,
-      intent: base,
-      streaming: true,
-      baseUrl: 'https://api.speko.dev',
-      apiKey: 'sk-test',
-    });
-  }
+/** Answers session.configure with session.ready. */
+function readyOnConfigure(ws: FakeSocket, after?: (ws: FakeSocket) => void) {
+  const send = ws.send;
+  ws.send = (data) => {
+    send(data);
+    if (typeof data === 'string' && (JSON.parse(data) as { type?: string }).type === 'session.configure') {
+      ws.deliver({ type: 'session.ready' });
+      after?.(ws);
+    }
+  };
+}
 
+const fastReconnect = {
+  baseDelayMs: 1,
+  maxDelayMs: 2,
+  maxConsecutive: 2,
+  healthyMs: 1_000_000,
+  openTimeoutMs: 200,
+};
+
+describe('SpekoSpeechStream', () => {
   let errSpy: ReturnType<typeof vi.spyOn>;
   let infoSpy: ReturnType<typeof vi.spyOn>;
   let warnSpy: ReturnType<typeof vi.spyOn>;
   beforeEach(() => {
-    // The base SpeechStream constructor instantiates the framework logger, which
-    // requires this in a unit context (no worker bootstrap runs it).
     initializeLogger({ pretty: false, level: 'fatal' });
     errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
@@ -345,800 +274,628 @@ describe('SpekoSpeechStream reconnect resilience', () => {
     errSpy.mockRestore();
     infoSpy.mockRestore();
     warnSpy.mockRestore();
+    delete process.env.SPEKO_STT_FLUSH_ENDPOINT;
   });
 
-  it('uses production defaults (5 consecutive reconnects, 5s ceiling)', () => {
-    expect(DEFAULT_RECONNECT_POLICY.maxConsecutive).toBe(5);
-    expect(DEFAULT_RECONNECT_POLICY.maxDelayMs).toBe(5000);
-  });
+  function makeStt(extra: Partial<ConstructorParameters<typeof SpekoSTT>[0]> = {}) {
+    return new SpekoSTT({
+      speko: makeFakeSpeko().speko,
+      language: 'en',
+      streaming: true,
+      routerUrl: ROUTER,
+      apiKey: KEY,
+      ...extra,
+    });
+  }
 
-  it('surfaces a recoverable:false error to the session after reconnects are exhausted (no silent deafness)', async () => {
-    const sttImpl = makeStreamingStt();
-    const errors: { type: string; recoverable: boolean; error: Error }[] = [];
-    sttImpl.on('error', (e) => errors.push(e));
-
-    // Every socket drops before it opens with a TRANSIENT code (1006 abnormal) →
-    // every attempt is reconnectable → the consecutive budget exhausts.
-    const createWebSocket: WebSocketFactory = () => {
-      const ws = fakeWs();
-      setTimeout(() => ws.onclose?.({ code: 1006 }), 0);
-      return ws as unknown as WebSocket;
-    };
-
-    const stream = new SpekoSpeechStream(sttImpl, {
-      baseUrl: 'https://api.speko.dev',
-      apiKey: 'sk-test',
-      intent: base,
-      constraints: undefined,
+  function makeStream(
+    createWebSocket: WebSocketFactory,
+    extra: Partial<ConstructorParameters<typeof SpekoSpeechStream>[1]> = {},
+    sttImpl = makeStt(),
+  ) {
+    return new SpekoSpeechStream(sttImpl, {
+      routerUrl: ROUTER,
+      apiKey: KEY,
+      language: 'en',
+      routing: undefined,
       keywords: undefined,
       createWebSocket,
       reconnect: fastReconnect,
+      ...extra,
     });
+  }
 
-    await vi.waitFor(() => expect(errors.length).toBeGreaterThan(0), {
-      timeout: 3000,
-      interval: 5,
-    });
-    expect(errors[0]?.type).toBe('stt_error');
-    expect(errors[0]?.recoverable).toBe(false);
-    expect(errors[0]?.error.message).toMatch(/permanently lost \(exhausted\)/);
-    stream.close();
-  });
-
-  it('gives up IMMEDIATELY on a permanent close code (4401 auth) without burning the reconnect budget', async () => {
-    const sttImpl = makeStreamingStt();
-    const errors: { type: string; recoverable: boolean; error: Error }[] = [];
-    sttImpl.on('error', (e) => errors.push(e));
-
-    // 4401 = unauthorized (stale/revoked key). A retry can NEVER recover, so the
-    // stream must fail fast — not reconnect 5x (~10-15s of caller-facing dead air)
-    // before the inevitable give-up.
-    let attempts = 0;
-    const createWebSocket: WebSocketFactory = () => {
-      attempts += 1;
-      const ws = fakeWs();
-      setTimeout(() => ws.onclose?.({ code: 4401 }), 0);
-      return ws as unknown as WebSocket;
-    };
-
-    const stream = new SpekoSpeechStream(sttImpl, {
-      baseUrl: 'https://api.speko.dev',
-      apiKey: 'sk-test',
-      intent: base,
-      constraints: undefined,
-      keywords: undefined,
-      createWebSocket,
-      reconnect: { ...fastReconnect, maxConsecutive: 5 },
-    });
-
-    await vi.waitFor(() => expect(errors.length).toBeGreaterThan(0), {
-      timeout: 3000,
-      interval: 5,
-    });
-    expect(errors[0]?.recoverable).toBe(false);
-    expect(errors[0]?.error.message).toMatch(/permanently lost \(permanent\)/);
-    // The whole point: ONE connection attempt, no wasted reconnects on a dead key.
-    expect(attempts).toBe(1);
-    stream.close();
-  });
-
-  it('gives up via the lifetime cap when a flap never trips the consecutive budget (#13)', async () => {
-    const sttImpl = makeStreamingStt();
-    const errors: { type: string; recoverable: boolean; error: Error }[] = [];
-    sttImpl.on('error', (e) => errors.push(e));
-
-    // maxConsecutive huge so it never trips; only the lifetime cap can stop an
-    // endless transient flap.
-    let attempts = 0;
-    const createWebSocket: WebSocketFactory = () => {
-      attempts += 1;
-      const ws = fakeWs();
-      setTimeout(() => ws.onclose?.({ code: 1006 }), 0);
-      return ws as unknown as WebSocket;
-    };
-
-    const stream = new SpekoSpeechStream(sttImpl, {
-      baseUrl: 'https://api.speko.dev',
-      apiKey: 'sk-test',
-      intent: base,
-      constraints: undefined,
-      keywords: undefined,
-      createWebSocket,
-      reconnect: {
-        baseDelayMs: 1,
-        maxDelayMs: 2,
-        maxConsecutive: 1000,
-        healthyMs: 0,
-        openTimeoutMs: 50,
-        maxLifetime: 3,
-      },
-    });
-
-    await vi.waitFor(() => expect(errors.length).toBeGreaterThan(0), {
-      timeout: 3000,
-      interval: 5,
-    });
-    expect(errors[0]?.recoverable).toBe(false);
-    expect(errors[0]?.error.message).toMatch(/permanently lost \(flapping\)/);
-    // initial attempt + maxLifetime(3) reconnects, then it gives up.
-    expect(attempts).toBeLessThanOrEqual(5);
-    stream.close();
-  });
-
-  it('recovers from a transient socket drop without deafening the call (reconnects, emits transcript, no error)', async () => {
-    const sttImpl = makeStreamingStt();
-    const errors: unknown[] = [];
-    sttImpl.on('error', (e) => errors.push(e));
-
-    let attempt = 0;
-    const createWebSocket: WebSocketFactory = () => {
-      attempt += 1;
-      const ws = fakeWs();
-      if (attempt === 1) {
-        // First socket drops mid-handshake (transient blip).
-        setTimeout(() => ws.onclose?.({ code: 1006 }), 0);
-      } else {
-        // Second socket connects, transcribes, and ends cleanly.
-        setTimeout(() => {
-          ws.readyState = 1; // OPEN
-          ws.onopen?.();
-          ws.onmessage?.({
-            data: JSON.stringify({ type: 'ready', provider: 'deepgram', model: 'nova-3' }),
-          });
-          ws.onmessage?.({
-            data: JSON.stringify({
-              type: 'transcript',
-              text: 'hello world',
-              isFinal: true,
-              confidence: 0.9,
-            }),
-          });
-          ws.onclose?.({ code: 1000 });
-        }, 0);
-      }
-      return ws as unknown as WebSocket;
-    };
-
-    const stream = new SpekoSpeechStream(sttImpl, {
-      baseUrl: 'https://api.speko.dev',
-      apiKey: 'sk-test',
-      intent: base,
-      constraints: undefined,
-      keywords: undefined,
-      createWebSocket,
-      reconnect: { ...fastReconnect, maxConsecutive: 5 },
-    });
-
+  function collect(stream: SpekoSpeechStream) {
     const got: stt.SpeechEvent[] = [];
-    const reader = (async () => {
+    const done = (async () => {
       for await (const ev of stream) got.push(ev);
     })();
-
-    await vi.waitFor(
-      () => expect(got.some((e) => e.type === stt.SpeechEventType.FINAL_TRANSCRIPT)).toBe(true),
-      { timeout: 3000, interval: 5 },
-    );
-    stream.close();
-    await reader;
-
-    expect(attempt).toBeGreaterThanOrEqual(2); // it really did reconnect
-    expect(errors).toHaveLength(0); // a transient drop must NOT surface a fatal error
-    const final = got.find((e) => e.type === stt.SpeechEventType.FINAL_TRANSCRIPT);
-    expect(final?.alternatives?.[0]?.text).toBe('hello world');
-  });
-
-  it('gives up instead of reconnecting forever when connections carry no audio (SPE-121)', async () => {
-    const sttImpl = makeStreamingStt();
-    const errors: { type: string; recoverable: boolean; error: Error }[] = [];
-    sttImpl.on('error', (e) => errors.push(e));
-
-    let attempts = 0;
-    // Every socket drops without ever carrying audio. With `healthyMs: 0`, EVERY
-    // failure "survives the healthy window" — so the ONLY thing standing between
-    // this and an infinite reconnect loop is the new `&& audioPumped` guard.
-    // Pre-fix (reset on survival alone) this is the exact SPE-121 prod pathology:
-    // a no-audio stream 1011s at the idle timeout, resets the budget, and
-    // reconnects forever (heavy 1011 spam, even on idle workers). Post-fix the
-    // budget climbs and the stream gives up after maxConsecutive.
-    const createWebSocket: WebSocketFactory = () => {
-      attempts += 1;
-      const ws = fakeWs();
-      setTimeout(() => ws.onclose?.({ code: 1011, reason: 'all_providers_failed' }), 0);
-      return ws as unknown as WebSocket;
-    };
-
-    const stream = new SpekoSpeechStream(sttImpl, {
-      baseUrl: 'https://api.speko.dev',
-      apiKey: 'sk-test',
-      intent: base,
-      constraints: undefined,
-      keywords: undefined,
-      createWebSocket,
-      reconnect: {
-        baseDelayMs: 1,
-        maxDelayMs: 2,
-        maxConsecutive: 3,
-        healthyMs: 0,
-        openTimeoutMs: 50,
-      },
-    });
-
-    // The stream must GIVE UP (surface a fatal error) rather than loop forever.
-    // Pre-fix this never fires (infinite reconnect) → the waitFor times out.
-    await vi.waitFor(() => expect(errors.length).toBeGreaterThan(0), {
-      timeout: 3000,
-      interval: 5,
-    });
-    expect(errors[0]?.recoverable).toBe(false);
-    expect(errors[0]?.error.message).toMatch(/permanently lost/);
-    stream.close();
-
-    // Bounded: 1 initial attempt + maxConsecutive(3) reconnects. A reset-on-
-    // survival loop would have called this an unbounded number of times.
-    expect(attempts).toBeLessThanOrEqual(4);
-  });
-});
-
-describe('SpekoSpeechStream flush-endpoint (SPEKO_STT_FLUSH_ENDPOINT)', () => {
-  const base = { language: 'en' };
-  const fastReconnect = {
-    baseDelayMs: 1,
-    maxDelayMs: 2,
-    maxConsecutive: 2,
-    healthyMs: 1_000_000,
-    openTimeoutMs: 50,
-  };
-
-  let errSpy: ReturnType<typeof vi.spyOn>;
-  let infoSpy: ReturnType<typeof vi.spyOn>;
-  let warnSpy: ReturnType<typeof vi.spyOn>;
-  beforeEach(() => {
-    initializeLogger({ pretty: false, level: 'fatal' });
-    errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
-    warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-  });
-  afterEach(() => {
-    errSpy.mockRestore();
-    infoSpy.mockRestore();
-    warnSpy.mockRestore();
-    delete process.env.SPEKO_STT_FLUSH_ENDPOINT;
-  });
-
-  function streamingStt() {
-    const { speko } = makeFakeSpeko({
-      text: '',
-      provider: 'smallest',
-      model: 'pulse',
-      confidence: 1,
-      failoverCount: 0,
-      scoresRunId: null,
-    });
-    return new SpekoSTT({
-      speko,
-      intent: base,
-      streaming: true,
-      baseUrl: 'https://api.speko.dev',
-      apiKey: 'sk-test',
-    });
+    return { got, done };
   }
 
-  // A fake socket that opens on the next tick and captures TEXT frames sent.
-  function openingWsFactory(sent: string[]): WebSocketFactory {
-    return () => {
-      const ws = {
-        binaryType: 'blob',
-        readyState: 0,
-        send: (d: unknown) => {
-          if (typeof d === 'string') sent.push(d);
-        },
-        close: () => {},
-        onopen: null as ((ev?: unknown) => void) | null,
-        onmessage: null as ((ev: { data: unknown }) => void) | null,
-        onerror: null as ((ev?: unknown) => void) | null,
-        onclose: null as ((ev: { code: number; reason?: string }) => void) | null,
-      };
-      setTimeout(() => {
-        ws.readyState = 1;
-        ws.onopen?.();
-      }, 0);
-      return ws as unknown as WebSocket;
-    };
-  }
+  const finals = (got: stt.SpeechEvent[]) => got.filter((e) => e.type === stt.SpeechEventType.FINAL_TRANSCRIPT);
 
-  function makeStream(sent: string[]) {
-    return new SpekoSpeechStream(streamingStt(), {
-      baseUrl: 'https://api.speko.dev',
-      apiKey: 'sk-test',
-      intent: base,
-      constraints: undefined,
-      keywords: undefined,
-      createWebSocket: openingWsFactory(sent),
-      reconnect: fastReconnect,
+  it('opens /v1/stt/stream with auth, the adapter User-Agent and a new Idempotency-Key per connection', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws, attempt) => {
+      if (attempt === 1) ws.onclose?.({ code: 1006 });
+      else ws.open();
     });
-  }
+    const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, maxConsecutive: 5 } });
+    stream.pushFrame(speechFrame());
 
-  const hasFrame = (sent: string[], type: string) =>
-    sent.some((s) => {
-      try {
-        return (JSON.parse(s) as { type?: string }).type === type;
-      } catch {
-        return false;
-      }
-    });
-
-  it('forwards a flush as {type:"flush"} when the flag is on', async () => {
-    process.env.SPEKO_STT_FLUSH_ENDPOINT = 'true';
-    const sent: string[] = [];
-    const stream = makeStream(sent);
-    await vi.waitFor(() => expect(hasFrame(sent, 'config')).toBe(true), {
-      timeout: 1000,
-      interval: 5,
-    });
-    stream.flush(); // enqueues the framework's FLUSH_SENTINEL
-    await vi.waitFor(() => expect(hasFrame(sent, 'flush')).toBe(true), {
-      timeout: 1000,
-      interval: 5,
-    });
+    await vi.waitFor(() => expect(sockets.length).toBe(2), { timeout: 2000, interval: 5 });
+    expect(sockets[0]!.url).toBe('wss://router.example.test/v1/stt/stream');
+    expect(sockets[0]!.headers['Authorization']).toBe(`Bearer ${KEY}`);
+    expect(sockets[0]!.headers['User-Agent']).toBe(USER_AGENT);
+    const keys = sockets.map((ws) => ws.headers['Idempotency-Key']);
+    expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(keys[0]).not.toBe(keys[1]);
     stream.close();
   });
 
-  it('does NOT send a flush frame when the flag is off (unchanged behavior)', async () => {
-    delete process.env.SPEKO_STT_FLUSH_ENDPOINT;
-    const sent: string[] = [];
-    const stream = makeStream(sent);
-    await vi.waitFor(() => expect(hasFrame(sent, 'config')).toBe(true), {
-      timeout: 1000,
-      interval: 5,
+  it('sends session.configure with the input format, language, arm-only routing and keywords, then audio after session.ready', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws) => {
+      readyOnConfigure(ws);
+      ws.open();
     });
-    stream.flush();
-    await new Promise((r) => setTimeout(r, 60)); // let pumpAudio drain the sentinel
-    expect(hasFrame(sent, 'flush')).toBe(false);
+    const stream = makeStream(createWebSocket, {
+      language: 'es-MX',
+      // A loosely built object: the auto arm's fields only must reach the wire.
+      routing: { mode: 'auto', objective: 'latency', provider: 'deepgram' } as never,
+      keywords: ['Speko', 'LiveKit'],
+    });
+    stream.pushFrame(speechFrame());
+    stream.pushFrame(speechFrame());
+
+    await vi.waitFor(() => expect(sockets[0]?.audio.length).toBe(2), { timeout: 2000, interval: 5 });
+    expect(sockets[0]!.texts[0]).toEqual({
+      type: 'session.configure',
+      audio: { encoding: 'pcm_s16le', sample_rate_hz: 16_000, channels: 1 },
+      language: 'es-MX',
+      routing: { mode: 'auto', objective: 'latency' },
+      options: { keywords: ['Speko', 'LiveKit'] },
+    });
+    expect(sockets[0]!.audio[0]!.byteLength).toBe(3200);
     stream.close();
+  });
+
+  it('omits routing and options when they are not set', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws) => ws.open());
+    const stream = makeStream(createWebSocket);
+    stream.pushFrame(speechFrame());
+    await vi.waitFor(() => expect(sockets[0]?.texts.length).toBe(1), { timeout: 2000, interval: 5 });
+    expect(sockets[0]!.texts[0]).not.toHaveProperty('routing');
+    expect(sockets[0]!.texts[0]).not.toHaveProperty('options');
+    // No audio before session.ready.
+    expect(sockets[0]!.audio).toHaveLength(0);
+    stream.close();
+  });
+
+  it('maps transcript.delta to interim and transcript.final to final events, with segment times', async () => {
+    const { createWebSocket } = scriptedFactory((ws) => {
+      readyOnConfigure(ws, (s) => {
+        s.deliver({ type: 'transcript.delta', text: 'hel' });
+        s.deliver({ type: 'usage.updated', usage: { duration_ms: 100 } });
+        s.deliver({
+          type: 'transcript.final',
+          text: 'hello',
+          segments: [{ text: 'hello', start_ms: 1500, end_ms: 2000 }],
+        });
+      });
+      ws.open();
+    });
+    const stream = makeStream(createWebSocket);
+    const { got, done } = collect(stream);
+    stream.pushFrame(speechFrame());
+
+    await vi.waitFor(() => expect(finals(got)).toHaveLength(1), { timeout: 2000, interval: 5 });
+    stream.close();
+    await done;
+
+    expect(got.map((e) => e.type)).toEqual([
+      stt.SpeechEventType.START_OF_SPEECH,
+      stt.SpeechEventType.INTERIM_TRANSCRIPT,
+      stt.SpeechEventType.FINAL_TRANSCRIPT,
+      stt.SpeechEventType.END_OF_SPEECH,
+    ]);
+    expect(finals(got)[0]!.alternatives?.[0]).toMatchObject({ text: 'hello', startTime: 1.5, endTime: 2, confidence: 1 });
+  });
+
+  it('drops an empty final outside speech', async () => {
+    const { createWebSocket } = scriptedFactory((ws) => {
+      readyOnConfigure(ws, (s) => {
+        s.deliver({ type: 'transcript.final', text: '' });
+        s.deliver({ type: 'transcript.final', text: 'yes' });
+      });
+      ws.open();
+    });
+    const stream = makeStream(createWebSocket);
+    const { got, done } = collect(stream);
+    stream.pushFrame(speechFrame());
+
+    await vi.waitFor(() => expect(finals(got)).toHaveLength(1), { timeout: 2000, interval: 5 });
+    stream.close();
+    await done;
+    expect(finals(got)[0]!.alternatives?.[0]?.text).toBe('yes');
+  });
+
+  it('sends input.commit on a flush only when SPEKO_STT_FLUSH_ENDPOINT is on', async () => {
+    for (const enabled of [true, false]) {
+      if (enabled) process.env.SPEKO_STT_FLUSH_ENDPOINT = 'true';
+      else delete process.env.SPEKO_STT_FLUSH_ENDPOINT;
+      const { sockets, createWebSocket } = scriptedFactory((ws) => {
+        readyOnConfigure(ws);
+        ws.open();
+      });
+      const stream = makeStream(createWebSocket);
+      stream.pushFrame(speechFrame());
+      await vi.waitFor(() => expect(sockets[0]?.audio.length).toBe(1), { timeout: 2000, interval: 5 });
+      stream.flush();
+      stream.pushFrame(speechFrame());
+      await vi.waitFor(() => expect(sockets[0]?.audio.length).toBe(2), { timeout: 2000, interval: 5 });
+      const commits = sockets[0]!.texts.filter((t) => t['type'] === 'input.commit');
+      expect(commits).toHaveLength(enabled ? 1 : 0);
+      stream.close();
+    }
   });
 
   it('flushActiveStreams reaches streams created via stream() and no-ops once they close', async () => {
     process.env.SPEKO_STT_FLUSH_ENDPOINT = 'true';
-    const sent: string[] = [];
-    const { speko } = makeFakeSpeko({
-      text: '',
-      provider: 'smallest',
-      model: 'pulse',
-      confidence: 1,
-      failoverCount: 0,
-      scoresRunId: null,
+    const { sockets, createWebSocket } = scriptedFactory((ws) => {
+      readyOnConfigure(ws);
+      ws.open();
     });
-    const sttImpl = new SpekoSTT({
-      speko,
-      intent: base,
-      streaming: true,
-      baseUrl: 'https://api.speko.dev',
-      apiKey: 'sk-test',
-      createWebSocket: openingWsFactory(sent),
-      reconnect: fastReconnect,
-    });
+    const sttImpl = makeStt({ createWebSocket, reconnect: fastReconnect });
     const stream = sttImpl.stream();
-    await vi.waitFor(() => expect(hasFrame(sent, 'config')).toBe(true), {
-      timeout: 1000,
-      interval: 5,
-    });
-    // The worker's VAD end-of-speech hook calls this — the sentinel must reach
-    // the wire as {type:'flush'} without the caller holding the stream itself.
+    stream.pushFrame(speechFrame());
+    await vi.waitFor(() => expect(sockets[0]?.audio.length).toBe(1), { timeout: 2000, interval: 5 });
+
     sttImpl.flushActiveStreams();
-    await vi.waitFor(() => expect(hasFrame(sent, 'flush')).toBe(true), {
-      timeout: 1000,
-      interval: 5,
-    });
+    stream.pushFrame(speechFrame());
+    await vi.waitFor(
+      () => expect(sockets[0]!.texts.some((t) => t['type'] === 'input.commit')).toBe(true),
+      { timeout: 2000, interval: 5 },
+    );
     stream.close();
-    // Retired stream: the registry prunes it instead of flushing into a throw.
     expect(() => sttImpl.flushActiveStreams()).not.toThrow();
   });
-});
 
-// Word-aligned streams feed LiveKit's adaptive interruption detector, which
-// (a) needs interim results so words arrive DURING overlap, and (b) treats a
-// `startTime === endTime === 0` alternative as "no timestamps" and discards
-// the ENTIRE buffer of user speech held during agent playback
-// (audio_recognition flushHeldTranscripts) — so 0/0 must never be emitted on
-// an aligned stream.
-describe('SpekoSpeechStream word-aligned emission', () => {
-  const base = { language: 'en' };
-  const fastReconnect = {
-    baseDelayMs: 1,
-    maxDelayMs: 2,
-    maxConsecutive: 2,
-    healthyMs: 1_000_000,
-    openTimeoutMs: 50,
-  };
-
-  let errSpy: ReturnType<typeof vi.spyOn>;
-  let infoSpy: ReturnType<typeof vi.spyOn>;
-  let warnSpy: ReturnType<typeof vi.spyOn>;
-  beforeEach(() => {
-    initializeLogger({ pretty: false, level: 'fatal' });
-    errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
-    warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-  });
-  afterEach(() => {
-    errSpy.mockRestore();
-    infoSpy.mockRestore();
-    warnSpy.mockRestore();
-  });
-
-  function streamingStt() {
-    const { speko } = makeFakeSpeko({
-      text: '',
-      provider: 'deepgram',
-      model: 'nova-3',
-      confidence: 1,
-      failoverCount: 0,
-      scoresRunId: null,
-    });
-    return new SpekoSTT({
-      speko,
-      intent: base,
-      streaming: true,
-      baseUrl: 'https://api.speko.dev',
-      apiKey: 'sk-test',
-    });
-  }
-
-  // Opens on the next tick, replies `ready`, then delivers the given frames.
-  function frameDeliveringWs(frames: readonly object[], sent: string[]): WebSocketFactory {
-    return () => {
-      const ws = {
-        binaryType: 'blob',
-        readyState: 0,
-        send: (d: unknown) => {
-          if (typeof d === 'string') sent.push(d);
-        },
-        close: () => {},
-        onopen: null as ((ev?: unknown) => void) | null,
-        onmessage: null as ((ev: { data: unknown }) => void) | null,
-        onerror: null as ((ev?: unknown) => void) | null,
-        onclose: null as ((ev: { code: number; reason?: string }) => void) | null,
+  it('ends the session with session.close and returns cleanly on session.closed', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws) => {
+      const send = ws.send;
+      readyOnConfigure(ws);
+      const afterReady = ws.send;
+      ws.send = (data) => {
+        afterReady(data);
+        if (typeof data === 'string' && (JSON.parse(data) as { type?: string }).type === 'session.close') {
+          ws.deliver({ type: 'session.closed' });
+        }
       };
-      setTimeout(() => {
-        ws.readyState = 1;
-        ws.onopen?.();
-        ws.onmessage?.({
-          data: JSON.stringify({ type: 'ready', provider: 'deepgram', model: 'nova-3' }),
-        });
-        for (const frame of frames) ws.onmessage?.({ data: JSON.stringify(frame) });
-      }, 0);
-      return ws as unknown as WebSocket;
-    };
-  }
-
-  function makeStream(options: { aligned: boolean; frames: readonly object[]; sent?: string[] }): {
-    stream: SpekoSpeechStream;
-    sent: string[];
-  } {
-    const sent = options.sent ?? [];
-    const stream = new SpekoSpeechStream(streamingStt(), {
-      baseUrl: 'https://api.speko.dev',
-      apiKey: 'sk-test',
-      intent: base,
-      constraints: undefined,
-      keywords: undefined,
-      alignedTranscript: options.aligned,
-      createWebSocket: frameDeliveringWs(options.frames, sent),
-      reconnect: fastReconnect,
-      // Frozen clock → connection offset 0 → emitted timings are exactly the
-      // provider's, keeping the assertions below deterministic.
-      now: () => 0,
+      void send;
+      ws.open();
     });
-    return { stream, sent };
-  }
-
-  function parseConfigFrame(sent: string[]): Record<string, unknown> | undefined {
-    for (const s of sent) {
-      try {
-        const parsed = JSON.parse(s) as { type?: string };
-        if (parsed.type === 'config') return parsed as Record<string, unknown>;
-      } catch {
-        // binary/audio frames
-      }
-    }
-    return undefined;
-  }
-
-  function hasSentFrame(sent: string[], type: string): boolean {
-    return sent.some((s) => {
-      try {
-        return (JSON.parse(s) as { type?: string }).type === type;
-      } catch {
-        return false;
-      }
-    });
-  }
-
-  const wordedFinal = {
-    type: 'transcript',
-    text: 'hello world',
-    isFinal: true,
-    confidence: 0.9,
-    words: [
-      { text: 'hello', start: 1.5, end: 2.0, confidence: 0.9 },
-      { text: 'world', start: 2.0, end: 2.5, confidence: 0.9 },
-    ],
-  };
-  const emptyWordlessFinal = { type: 'transcript', text: '', isFinal: true, confidence: 0 };
-
-  it('requests interim results in the config frame on an aligned stream (and not otherwise)', async () => {
-    const aligned = makeStream({ aligned: true, frames: [] });
-    await vi.waitFor(() => expect(parseConfigFrame(aligned.sent)).toBeDefined(), {
-      timeout: 1000,
-      interval: 5,
-    });
-    expect(parseConfigFrame(aligned.sent)?.interimResults).toBe(true);
-    aligned.stream.close();
-
-    const plain = makeStream({ aligned: false, frames: [] });
-    await vi.waitFor(() => expect(parseConfigFrame(plain.sent)).toBeDefined(), {
-      timeout: 1000,
-      interval: 5,
-    });
-    expect(parseConfigFrame(plain.sent)).not.toHaveProperty('interimResults');
-    plain.stream.close();
-  });
-
-  it('aligned: skips words-less empty finals outside speech (the held-buffer nuke) but still emits real transcripts', async () => {
-    const { stream } = makeStream({
-      aligned: true,
-      frames: [emptyWordlessFinal, wordedFinal],
-    });
-    const got: stt.SpeechEvent[] = [];
-    const reader = (async () => {
-      for await (const ev of stream) got.push(ev);
-    })();
-
-    await vi.waitFor(
-      () => expect(got.some((e) => e.type === stt.SpeechEventType.FINAL_TRANSCRIPT)).toBe(true),
-      { timeout: 3000, interval: 5 },
-    );
-    stream.close();
-    await reader;
-
-    const finals = got.filter((e) => e.type === stt.SpeechEventType.FINAL_TRANSCRIPT);
-    expect(finals).toHaveLength(1); // the empty final was dropped, not emitted as ''
-    expect(finals[0]?.alternatives?.[0]?.text).toBe('hello world');
-    expect(finals[0]?.alternatives?.[0]?.startTime).toBe(1.5);
-    expect(finals[0]?.alternatives?.[0]?.endTime).toBe(2.5);
-    expect(got.filter((e) => e.type === stt.SpeechEventType.START_OF_SPEECH)).toHaveLength(1);
-  });
-
-  it('logs one close summary with transcript drop/emission counters', async () => {
-    const sent: string[] = [];
-    const stream = new SpekoSpeechStream(streamingStt(), {
-      baseUrl: 'https://api.speko.dev',
-      apiKey: 'sk-test',
-      intent: base,
-      sessionId: 'sess-observe',
-      constraints: undefined,
-      keywords: undefined,
-      alignedTranscript: true,
-      createWebSocket: frameDeliveringWs(
-        [
-          { type: 'transcript', text: '', isFinal: false, confidence: 0 },
-          emptyWordlessFinal,
-          wordedFinal,
-        ],
-        sent,
-      ),
-      reconnect: fastReconnect,
-      now: () => 0,
-    });
-    const got: stt.SpeechEvent[] = [];
-    const reader = (async () => {
-      for await (const ev of stream) got.push(ev);
-    })();
-
-    stream.pushFrame(new AudioFrame(new Int16Array(16_000), 16_000, 1, 16_000));
+    const sttImpl = makeStt();
+    const errors: unknown[] = [];
+    sttImpl.on('error', (e) => errors.push(e));
+    const stream = makeStream(createWebSocket, {}, sttImpl);
+    const { done } = collect(stream);
+    stream.pushFrame(speechFrame());
     stream.endInput();
-    await vi.waitFor(
-      () => expect(got.some((e) => e.type === stt.SpeechEventType.FINAL_TRANSCRIPT)).toBe(true),
-      { timeout: 3000, interval: 5 },
+
+    await done;
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]!.texts.map((t) => t['type'])).toEqual(['session.configure', 'session.close']);
+    expect(errors).toHaveLength(0);
+  });
+
+  it('recovers from a transient drop: reconnects and keeps transcribing without an error', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws, attempt) => {
+      if (attempt === 1) {
+        ws.onclose?.({ code: 1006 });
+        return;
+      }
+      readyOnConfigure(ws, (s) => s.deliver({ type: 'transcript.final', text: 'hello world' }));
+      ws.open();
+    });
+    const sttImpl = makeStt();
+    const errors: unknown[] = [];
+    sttImpl.on('error', (e) => errors.push(e));
+    const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, maxConsecutive: 5 } }, sttImpl);
+    const { got, done } = collect(stream);
+    stream.pushFrame(speechFrame());
+
+    await vi.waitFor(() => expect(finals(got)).toHaveLength(1), { timeout: 3000, interval: 5 });
+    stream.close();
+    await done;
+
+    expect(sockets.length).toBeGreaterThanOrEqual(2);
+    expect(errors).toHaveLength(0);
+    expect(finals(got)[0]!.alternatives?.[0]?.text).toBe('hello world');
+  });
+
+  it('surfaces a recoverable:false error after reconnects are exhausted', async () => {
+    const { createWebSocket } = scriptedFactory((ws) => ws.onclose?.({ code: 1006 }));
+    const sttImpl = makeStt();
+    const errors: { type: string; recoverable: boolean; error: Error }[] = [];
+    sttImpl.on('error', (e) => errors.push(e));
+    const stream = makeStream(createWebSocket, {}, sttImpl);
+    stream.pushFrame(speechFrame());
+
+    await vi.waitFor(() => expect(errors.length).toBeGreaterThan(0), { timeout: 3000, interval: 5 });
+    expect(errors[0]).toMatchObject({ type: 'stt_error', recoverable: false });
+    expect(errors[0]!.error.message).toMatch(/permanently lost \(exhausted\)/);
+    stream.close();
+  });
+
+  it('gives up at once on a permanent close code (4401)', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws) => ws.onclose?.({ code: 4401 }));
+    const sttImpl = makeStt();
+    const errors: { recoverable: boolean; error: Error }[] = [];
+    sttImpl.on('error', (e) => errors.push(e));
+    const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, maxConsecutive: 5 } }, sttImpl);
+    stream.pushFrame(speechFrame());
+
+    await vi.waitFor(() => expect(errors.length).toBeGreaterThan(0), { timeout: 3000, interval: 5 });
+    expect(errors[0]!.error.message).toMatch(/permanently lost \(permanent\)/);
+    expect(sockets).toHaveLength(1);
+    stream.close();
+  });
+
+  it('gives up at once on a router error frame with retryable:false, and reconnects on retryable:true', async () => {
+    for (const retryable of [false, true]) {
+      const { sockets, createWebSocket } = scriptedFactory((ws, attempt) => {
+        if (attempt > 1) {
+          ws.onclose?.({ code: 4401 });
+          return;
+        }
+        readyOnConfigure(ws, (s) =>
+          s.deliver({ type: 'error', error: { code: 'insufficient_credit', message: 'no credit', retryable } }),
+        );
+        ws.open();
+      });
+      const sttImpl = makeStt();
+      const errors: { error: Error }[] = [];
+      sttImpl.on('error', (e) => errors.push(e));
+      const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, maxConsecutive: 5 } }, sttImpl);
+      stream.pushFrame(speechFrame());
+
+      await vi.waitFor(() => expect(errors.length).toBeGreaterThan(0), { timeout: 3000, interval: 5 });
+      if (retryable) {
+        // Reconnected once; the second socket's 4401 ends it.
+        expect(sockets).toHaveLength(2);
+      } else {
+        expect(sockets).toHaveLength(1);
+        expect(errors[0]!.error.message).toMatch(/insufficient_credit/);
+      }
+      stream.close();
+    }
+  });
+
+  it('gives up via the lifetime cap when a flap never trips the consecutive budget', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws) => ws.onclose?.({ code: 1006 }));
+    const sttImpl = makeStt();
+    const errors: { error: Error }[] = [];
+    sttImpl.on('error', (e) => errors.push(e));
+    const stream = makeStream(
+      createWebSocket,
+      {
+        reconnect: { baseDelayMs: 1, maxDelayMs: 2, maxConsecutive: 1000, healthyMs: 0, openTimeoutMs: 200, maxLifetime: 3 },
+      },
+      sttImpl,
     );
-    await vi.waitFor(() => expect(hasSentFrame(sent, 'end')).toBe(true), {
-      timeout: 1000,
+    stream.pushFrame(speechFrame());
+
+    await vi.waitFor(() => expect(errors.length).toBeGreaterThan(0), { timeout: 3000, interval: 5 });
+    expect(errors[0]!.error.message).toMatch(/permanently lost \(flapping\)/);
+    expect(sockets.length).toBeLessThanOrEqual(5);
+    stream.close();
+  });
+
+  it('opens no socket before the first audio frame, and none when input ends without audio', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws) => {
+      readyOnConfigure(ws);
+      ws.open();
+    });
+    const late = makeStream(createWebSocket);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(sockets).toHaveLength(0);
+    late.pushFrame(speechFrame());
+    await vi.waitFor(() => expect(sockets[0]?.audio.length).toBe(1), { timeout: 2000, interval: 5 });
+    expect(sockets[0]!.texts[0]!['type']).toBe('session.configure');
+    late.close();
+
+    const silent = makeStream(createWebSocket);
+    const { done } = collect(silent);
+    silent.endInput();
+    await done;
+    expect(sockets).toHaveLength(1);
+  });
+
+  it('keeps the turn open across an interim final, ending it on the last final', async () => {
+    const { createWebSocket } = scriptedFactory((ws) => {
+      readyOnConfigure(ws, (s) => {
+        s.deliver({ type: 'transcript.final', text: 'so the first part', interim: true });
+        s.deliver({ type: 'transcript.final', text: 'and the rest' });
+      });
+      ws.open();
+    });
+    const stream = makeStream(createWebSocket);
+    const { got, done } = collect(stream);
+    stream.pushFrame(speechFrame());
+    await vi.waitFor(() => expect(finals(got)).toHaveLength(2), { timeout: 2000, interval: 5 });
+    stream.close();
+    await done;
+    expect(got.map((e) => e.type)).toEqual([
+      stt.SpeechEventType.START_OF_SPEECH,
+      stt.SpeechEventType.FINAL_TRANSCRIPT,
+      stt.SpeechEventType.FINAL_TRANSCRIPT,
+      stt.SpeechEventType.END_OF_SPEECH,
+    ]);
+  });
+
+  it('surfaces a socket lost after the input ended but before session.closed', async () => {
+    const { createWebSocket } = scriptedFactory((ws) => {
+      readyOnConfigure(ws);
+      const send = ws.send;
+      ws.send = (data) => {
+        send(data);
+        if (typeof data === 'string' && (JSON.parse(data) as { type?: string }).type === 'session.close') {
+          ws.onclose?.({ code: 1006 });
+        }
+      };
+      ws.open();
+    });
+    const sttImpl = makeStt();
+    const errors: { error: Error; recoverable: boolean }[] = [];
+    sttImpl.on('error', (e) => errors.push(e));
+    const stream = makeStream(createWebSocket, {}, sttImpl);
+    const { done } = collect(stream);
+    stream.pushFrame(speechFrame());
+    stream.endInput();
+    await done;
+    expect(errors).toHaveLength(1);
+    expect(errors[0]!.error.message).toMatch(/before session.closed/);
+  });
+
+  it('reports a router error after the input ended once, without reconnecting', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws) => {
+      readyOnConfigure(ws);
+      const send = ws.send;
+      ws.send = (data) => {
+        send(data);
+        if (typeof data === 'string' && (JSON.parse(data) as { type?: string }).type === 'session.close') {
+          ws.deliver({ type: 'error', error: { code: 'provider_error', message: 'no final', retryable: true } });
+        }
+      };
+      ws.open();
+    });
+    const sttImpl = makeStt();
+    const errors: { error: Error }[] = [];
+    sttImpl.on('error', (e) => errors.push(e));
+    const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, maxConsecutive: 5 } }, sttImpl);
+    const { done } = collect(stream);
+    stream.pushFrame(speechFrame());
+    stream.endInput();
+    await done;
+    expect(sockets).toHaveLength(1);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]!.error.message).toMatch(/provider_error/);
+  });
+
+  it('fails and closes a session that accepts session.close and then stays silent', async () => {
+    let closes = 0;
+    const { sockets, createWebSocket } = scriptedFactory((ws) => {
+      ws.close = () => {
+        closes += 1;
+      };
+      readyOnConfigure(ws);
+      ws.open();
+    });
+    const sttImpl = makeStt();
+    const errors: { error: Error }[] = [];
+    sttImpl.on('error', (e) => errors.push(e));
+    const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, responseTimeoutMs: 50 } }, sttImpl);
+    const { done } = collect(stream);
+    stream.pushFrame(speechFrame());
+    stream.endInput();
+    await done;
+    expect(sockets).toHaveLength(1);
+    expect(closes).toBe(1);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]!.error.message).toMatch(/no answer to session.close/);
+  });
+
+  it('reconnects on an unanswered input.commit, not on plain silence, and the new connection owns the input', async () => {
+    process.env.SPEKO_STT_FLUSH_ENDPOINT = 'true';
+    const { sockets, createWebSocket } = scriptedFactory((ws, attempt) => {
+      readyOnConfigure(ws);
+      if (attempt > 1) {
+        const send = ws.send;
+        ws.send = (data) => {
+          send(data);
+          if (typeof data === 'string' && (JSON.parse(data) as { type?: string }).type === 'session.close') {
+            ws.deliver({ type: 'session.closed' });
+          }
+        };
+      }
+      ws.open();
+    });
+    const sttImpl = makeStt();
+    const errors: unknown[] = [];
+    sttImpl.on('error', (e) => errors.push(e));
+    const stream = makeStream(
+      createWebSocket,
+      { reconnect: { ...fastReconnect, responseTimeoutMs: 50, maxConsecutive: 5 } },
+      sttImpl,
+    );
+    const { done } = collect(stream);
+    stream.pushFrame(speechFrame());
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(sockets).toHaveLength(1);
+    stream.flush();
+    await vi.waitFor(() => expect(sockets[1]?.texts[0]?.['type']).toBe('session.configure'), {
+      timeout: 2000,
       interval: 5,
     });
-    stream.close();
-    await reader;
+    expect(sockets[0]!.texts.find((t) => t['type'] === 'input.commit')).toEqual({ type: 'input.commit', commit_id: 'c1' });
+    // The retired connection's pending read must not take the next frame or the end of input.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    stream.pushFrame(speechFrame());
+    await vi.waitFor(() => expect(sockets[1]!.audio.length).toBeGreaterThanOrEqual(1), { timeout: 2000, interval: 5 });
+    stream.endInput();
+    await done;
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1]!.texts.map((t) => t['type'])).toContain('session.close');
+    expect(errors).toHaveLength(0);
+  });
 
-    // The summary is emitted from run()'s finally, which settles just after
-    // the reader drains - poll briefly instead of asserting synchronously.
-    const findSummaryCall = () =>
+  describe('owed commit answers', () => {
+    /** A router that answers the listed commit ids (later, as a real socket would) and streams deltas. */
+    function commitRouter(answer: string[], onClose?: (ws: FakeSocket) => void) {
+      const tickers: ReturnType<typeof setInterval>[] = [];
+      const factory = scriptedFactory((ws, attempt) => {
+        const send = ws.send;
+        ws.send = (data) => {
+          send(data);
+          if (typeof data !== 'string') return;
+          const frame = JSON.parse(data) as { type?: string; commit_id?: string };
+          if (frame.type === 'session.configure') {
+            setTimeout(() => ws.deliver({ type: 'session.ready', commit_ids: true }), 0);
+            if (attempt === 1) tickers.push(setInterval(() => ws.deliver({ type: 'transcript.delta', text: '...' }), 10));
+          }
+          if (attempt === 1 && frame.type === 'input.commit' && answer.includes(frame.commit_id!)) {
+            setTimeout(() => ws.deliver({ type: 'transcript.final', text: '', commit_id: frame.commit_id }), 5);
+          }
+          if (frame.type === 'session.close') onClose?.(ws);
+        };
+        ws.open();
+      });
+      return { ...factory, stop: () => tickers.forEach(clearInterval) };
+    }
+
+    it('times out the oldest unanswered commit while a later one is answered and deltas keep coming', async () => {
+      process.env.SPEKO_STT_FLUSH_ENDPOINT = 'true';
+      const { sockets, createWebSocket, stop } = commitRouter(['c2']);
+      const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, responseTimeoutMs: 80, maxConsecutive: 5 } });
+      stream.pushFrame(speechFrame());
+      await vi.waitFor(() => expect(sockets[0]?.texts.length).toBeGreaterThanOrEqual(1), { timeout: 2000, interval: 5 });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      stream.flush();
+      stream.pushFrame(speechFrame());
+      stream.flush();
+      const t0 = Date.now();
+      // Deltas are still flowing when the deadline fires.
+      await vi.waitFor(() => expect(sockets.length).toBeGreaterThanOrEqual(2), { timeout: 400, interval: 5 });
+      expect(Date.now() - t0).toBeLessThan(400);
+      stop();
+      stream.close();
+    });
+
+    it('keeps the connection when every commit is answered', async () => {
+      process.env.SPEKO_STT_FLUSH_ENDPOINT = 'true';
+      const { sockets, createWebSocket, stop } = commitRouter(['c1', 'c2']);
+      const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, responseTimeoutMs: 80, maxConsecutive: 5 } });
+      stream.pushFrame(speechFrame());
+      await vi.waitFor(() => expect(sockets[0]?.texts.length).toBeGreaterThanOrEqual(1), { timeout: 2000, interval: 5 });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      stream.flush();
+      stream.pushFrame(speechFrame());
+      stream.flush();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(sockets).toHaveLength(1);
+      stop();
+      stream.close();
+    });
+
+    it('reports a session closed with a commit unanswered, and accepts one closed after its empty answer', async () => {
+      process.env.SPEKO_STT_FLUSH_ENDPOINT = 'true';
+      for (const answered of [false, true]) {
+        const { sockets, createWebSocket, stop } = commitRouter(answered ? ['c1'] : [], (ws) =>
+          setTimeout(() => ws.deliver({ type: 'session.closed' }), 20),
+        );
+        const sttImpl = makeStt();
+        const errors: { error: Error }[] = [];
+        sttImpl.on('error', (e) => errors.push(e));
+        const stream = makeStream(createWebSocket, {}, sttImpl);
+        const { done } = collect(stream);
+        stream.pushFrame(speechFrame());
+        await vi.waitFor(() => expect(sockets[0]?.texts.length).toBeGreaterThanOrEqual(1), { timeout: 2000, interval: 5 });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        stream.flush();
+        stream.endInput();
+        await done;
+        stop();
+        expect(sockets).toHaveLength(1);
+        if (answered) {
+          expect(errors).toHaveLength(0);
+        } else {
+          expect(errors).toHaveLength(1);
+          expect(errors[0]!.error.message).toMatch(/input.commit unanswered/);
+        }
+      }
+    });
+  });
+
+  it('fails a connection whose session.ready never comes, and reconnects', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws, attempt) => {
+      if (attempt > 1) readyOnConfigure(ws, (s) => s.deliver({ type: 'transcript.final', text: 'ok' }));
+      ws.open();
+    });
+    const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, openTimeoutMs: 50, maxConsecutive: 5 } });
+    const { got, done } = collect(stream);
+    stream.pushFrame(speechFrame());
+    await vi.waitFor(() => expect(finals(got)).toHaveLength(1), { timeout: 2000, interval: 5 });
+    expect(sockets.length).toBeGreaterThanOrEqual(2);
+    stream.close();
+    await done;
+  });
+
+  it('settles at once when closed while waiting for session.ready', async () => {
+    const { createWebSocket } = scriptedFactory((ws) => ws.open());
+    const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, openTimeoutMs: 60_000 } });
+    const { done } = collect(stream);
+    stream.pushFrame(speechFrame());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    stream.close();
+    await done;
+  });
+
+  it('uses production defaults (5 consecutive reconnects, 5 s ceiling)', () => {
+    expect(DEFAULT_RECONNECT_POLICY.maxConsecutive).toBe(5);
+    expect(DEFAULT_RECONNECT_POLICY.maxDelayMs).toBe(5000);
+  });
+
+  it('logs one close summary with its counters', async () => {
+    const { createWebSocket } = scriptedFactory((ws) => {
+      readyOnConfigure(ws, (s) => {
+        s.deliver({ type: 'transcript.delta', text: '' });
+        s.deliver({ type: 'transcript.final', text: '' });
+        s.deliver({ type: 'transcript.final', text: 'hi' });
+      });
+      ws.open();
+    });
+    const stream = makeStream(createWebSocket, { sessionId: 'sess-observe' });
+    const { got, done } = collect(stream);
+    stream.pushFrame(speechFrame());
+    await vi.waitFor(() => expect(finals(got)).toHaveLength(1), { timeout: 2000, interval: 5 });
+    stream.close();
+    await done;
+
+    const find = () =>
       infoSpy.mock.calls.find(
-        ([line]) =>
+        ([line]: unknown[]) =>
           typeof line === 'string' &&
           line.includes('"marker":"stt_stream_summary"') &&
           line.includes('"sessionId":"sess-observe"'),
       );
-    await vi.waitFor(() => expect(findSummaryCall()).toBeDefined(), {
-      timeout: 1000,
-      interval: 5,
-    });
-    const summaryCall = findSummaryCall();
-    const summary = JSON.parse(summaryCall?.[0] as string) as Record<string, unknown>;
-    expect(summary).toMatchObject({
-      marker: 'stt_stream_summary',
-      label: 'speko.SpeechStream',
+    await vi.waitFor(() => expect(find()).toBeDefined(), { timeout: 1000, interval: 5 });
+    expect(JSON.parse(find()![0] as string)).toMatchObject({
       sessionId: 'sess-observe',
       framesReceived: 3,
       finalsReceived: 2,
       emptyFinalsDropped: 1,
-      emptyInterimsDropped: 1,
       transcriptsEmitted: 1,
-      audioMsPumped: 1000,
-      alignedRebaseApplied: 1,
-      alignedWordStartOffsetMinS: 1.5,
-      alignedWordStartOffsetMaxS: 2,
+      audioMsPumped: 100,
     });
-    expect(
-      warnSpy.mock.calls.some(
-        ([line]) => typeof line === 'string' && line.includes('"marker":"stt_stream_summary"'),
-      ),
-    ).toBe(false);
-  });
-
-  it('aligned: stamps words-less non-empty frames at the session clock — never the 0/0 sentinel, even before any worded frame', async () => {
-    // ElevenLabs realtime interims carry text but no words; before this guard
-    // the FIRST such frame of a call was stamped 0/0 (nothing seen yet).
-    const clock = { t: 0 };
-    const sent: string[] = [];
-    const createWebSocket: WebSocketFactory = () => {
-      const ws = {
-        binaryType: 'blob',
-        readyState: 0,
-        send: (d: unknown) => {
-          if (typeof d === 'string') sent.push(d);
-        },
-        close: () => {},
-        onopen: null as ((ev?: unknown) => void) | null,
-        onmessage: null as ((ev: { data: unknown }) => void) | null,
-        onerror: null as ((ev?: unknown) => void) | null,
-        onclose: null as ((ev: { code: number; reason?: string }) => void) | null,
-      };
-      setTimeout(() => {
-        clock.t += 100; // connect latency
-        ws.readyState = 1;
-        ws.onopen?.();
-        ws.onmessage?.({
-          data: JSON.stringify({ type: 'ready', provider: 'elevenlabs', model: 'scribe-rt' }),
-        });
-        clock.t += 5_000; // 5s into the call, user speaks
-        ws.onmessage?.({
-          data: JSON.stringify({
-            type: 'transcript',
-            text: 'uh huh',
-            isFinal: true,
-            confidence: 0.5,
-          }),
-        });
-      }, 0);
-      return ws as unknown as WebSocket;
-    };
-    const stream = new SpekoSpeechStream(streamingStt(), {
-      baseUrl: 'https://api.speko.dev',
-      apiKey: 'sk-test',
-      intent: base,
-      constraints: undefined,
-      keywords: undefined,
-      alignedTranscript: true,
-      createWebSocket,
-      reconnect: fastReconnect,
-      now: () => clock.t,
-    });
-    const got: stt.SpeechEvent[] = [];
-    const reader = (async () => {
-      for await (const ev of stream) got.push(ev);
-    })();
-
-    await vi.waitFor(
-      () => expect(got.some((e) => e.type === stt.SpeechEventType.FINAL_TRANSCRIPT)).toBe(true),
-      { timeout: 3000, interval: 5 },
-    );
-    stream.close();
-    await reader;
-
-    const wordless = got.find((e) => e.type === stt.SpeechEventType.FINAL_TRANSCRIPT)
-      ?.alternatives?.[0];
-    expect(wordless?.text).toBe('uh huh');
-    // Session-clock stamp (5.1s in), NOT the 0/0 sentinel.
-    expect(wordless?.startTime).toBe(5.1);
-    expect(wordless?.endTime).toBe(5.1);
-  });
-
-  it('aligned: rebases provider word timings onto the session clock across reconnects', async () => {
-    // Provider word clocks restart at ~0 on every gateway connection, but the
-    // reconnect is invisible to LiveKit, whose echo ignore-window is
-    // session-scoped — un-rebased times would map post-reconnect barge-ins
-    // into the deep past and get them discarded.
-    const clock = { t: 0 };
-    let attempt = 0;
-    const createWebSocket: WebSocketFactory = () => {
-      attempt += 1;
-      const ws = {
-        binaryType: 'blob',
-        readyState: 0,
-        send: () => {},
-        close: () => {},
-        onopen: null as ((ev?: unknown) => void) | null,
-        onmessage: null as ((ev: { data: unknown }) => void) | null,
-        onerror: null as ((ev?: unknown) => void) | null,
-        onclose: null as ((ev: { code: number; reason?: string }) => void) | null,
-      };
-      if (attempt === 1) {
-        // First connection dies 1s into the call (transient blip).
-        setTimeout(() => {
-          clock.t = 1_000;
-          ws.onclose?.({ code: 1006 });
-        }, 0);
-      } else {
-        setTimeout(() => {
-          clock.t = 120_000; // reconnected 2 minutes into the session
-          ws.readyState = 1;
-          ws.onopen?.();
-          ws.onmessage?.({
-            data: JSON.stringify({ type: 'ready', provider: 'deepgram', model: 'nova-3' }),
-          });
-          ws.onmessage?.({ data: JSON.stringify(wordedFinal) }); // provider clock restarted: words at 1.5-2.5
-        }, 0);
-      }
-      return ws as unknown as WebSocket;
-    };
-    const stream = new SpekoSpeechStream(streamingStt(), {
-      baseUrl: 'https://api.speko.dev',
-      apiKey: 'sk-test',
-      intent: base,
-      constraints: undefined,
-      keywords: undefined,
-      alignedTranscript: true,
-      createWebSocket,
-      reconnect: { ...fastReconnect, maxConsecutive: 5 },
-      now: () => clock.t,
-    });
-    const got: stt.SpeechEvent[] = [];
-    const reader = (async () => {
-      for await (const ev of stream) got.push(ev);
-    })();
-
-    await vi.waitFor(
-      () => expect(got.some((e) => e.type === stt.SpeechEventType.FINAL_TRANSCRIPT)).toBe(true),
-      { timeout: 3000, interval: 5 },
-    );
-    stream.close();
-    await reader;
-
-    const final = got.find((e) => e.type === stt.SpeechEventType.FINAL_TRANSCRIPT)
-      ?.alternatives?.[0];
-    // 1.5-2.5s on the NEW connection's clock → 121.5-122.5s of session time.
-    expect(final?.startTime).toBe(121.5);
-    expect(final?.endTime).toBe(122.5);
-    expect(final?.words?.[0]?.startTime).toBe(121.5);
-    expect(final?.words?.[1]?.endTime).toBe(122.5);
-  });
-
-  it('non-aligned: keeps the legacy behavior (empty finals emitted with 0/0)', async () => {
-    const { stream } = makeStream({ aligned: false, frames: [emptyWordlessFinal] });
-    const got: stt.SpeechEvent[] = [];
-    const reader = (async () => {
-      for await (const ev of stream) got.push(ev);
-    })();
-
-    await vi.waitFor(
-      () => expect(got.some((e) => e.type === stt.SpeechEventType.FINAL_TRANSCRIPT)).toBe(true),
-      { timeout: 3000, interval: 5 },
-    );
-    stream.close();
-    await reader;
-
-    const final = got.find((e) => e.type === stt.SpeechEventType.FINAL_TRANSCRIPT);
-    expect(final?.alternatives?.[0]?.text).toBe('');
-    expect(final?.alternatives?.[0]?.startTime).toBe(0);
-    expect(final?.alternatives?.[0]?.endTime).toBe(0);
   });
 });

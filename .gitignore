@@ -1,0 +1,5 @@
+.sdk/
+spekoai-sdk-*.tgz
+node_modules/
+dist/
+.tsbuildinfo/

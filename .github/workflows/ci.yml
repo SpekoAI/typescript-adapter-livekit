@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [next]
+  push:
+    branches: [next]
+
+permissions:
+  contents: read
+
+env:
+  # typescript-sdk next (1.0.0, with #3 and #4). Move it when next moves.
+  SDK_REF: 123354ac7978ed52fffa105ef244c083be2484d0
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # @spekoai/sdk 1.0.0 is not on npm until the 1.x line is published under
+      # the next dist-tag. Until then CI builds it from the SDK's 1.x branch at a
+      # pinned commit and installs the packed tarball, as a consumer would.
+      - uses: actions/checkout@v4
+        with:
+          repository: SpekoAI/typescript-sdk
+          ref: ${{ env.SDK_REF }}
+          path: .sdk
+
+      - name: Build and pack @spekoai/sdk
+        working-directory: .sdk
+        run: |
+          npm install --no-save
+          npx tsc -p tsconfig.publish.json
+          npm pack --pack-destination ..
+
+      - run: npm install --no-save ./spekoai-sdk-1.0.0.tgz
+
+      - name: Build for publish
+        run: npx tsc -p tsconfig.publish.json
+
+      - name: Verify built adapter version
+        run: node scripts/check-package-version.mjs
+
+      - name: Typecheck source and tests
+        run: npx tsc -p tsconfig.test.json
+
+      - name: Test
+        run: npx vitest run
