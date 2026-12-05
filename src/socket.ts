@@ -38,7 +38,10 @@ export function validateRouterTarget(routerUrl: string, apiKey: string, who: str
   } catch {
     throw new Error(`${who}: routerUrl must be an absolute http(s) URL, got ${JSON.stringify(routerUrl)}`);
   }
-  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.hostname === '') {
+  // The parser promotes a path segment to the host when the authority is
+  // empty ("https:///relay"), so the raw string must carry one too.
+  const authority = /^https?:\/\/[^/?#]/i.test(routerUrl);
+  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.hostname === '' || !authority) {
     throw new Error(`${who}: routerUrl must be an absolute http(s) URL, got ${JSON.stringify(routerUrl)}`);
   }
   if (typeof apiKey !== 'string' || !apiKey.startsWith('sk_speko_')) {

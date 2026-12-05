@@ -162,9 +162,11 @@ const spekoTTS = new tts.StreamAdapter(
   can still cancel it (`input.cancel`).
 - **LLM.** `max_output_tokens` defaults to 1024 (`llm.maxTokens`). The router
   has no tool choice or parallel-call switch, so LiveKit's `toolChoice` and
-  `parallelToolCalls` are not sent. Tools passed to `createSpekoComponents`
+  `parallelToolCalls` are not sent, except that `toolChoice: 'none'` sends
+  no tools for that turn. Otherwise tools passed to `createSpekoComponents`
   are sent on every turn next to LiveKit's runtime tools; a runtime tool wins
-  on a name clash.
+  on a name clash. Function calls reach LiveKit only once the router completes
+  the whole response, so a cut stream never runs a tool.
 - **Errors.** Router and SDK errors become LiveKit `APIError`s; the router's
   `retryable` verdict decides whether LiveKit retries.
 

@@ -262,6 +262,7 @@ export async function streamSentence(args: StreamSentenceArgs): Promise<{ route:
   await new Promise<void>((resolve, reject) => {
     let settled = false;
     let phaseTimer: ReturnType<typeof setTimeout> | undefined;
+    let utteranceDone = false;
     /** (Re)arm the deadline for the router's next frame. */
     const expectWithin = (ms: number, what: string) => {
       if (settled) return;
@@ -365,9 +366,16 @@ export async function streamSentence(args: StreamSentenceArgs): Promise<{ route:
           return;
         }
         case 'utterance.done':
+          utteranceDone = true;
           ws.send(JSON.stringify({ type: 'session.close' }));
           return;
         case 'session.closed':
+          if (!utteranceDone) {
+            // A close without the utterance's done event can follow a cut
+            // provider stream: the audio so far is not the whole sentence.
+            finish(new APIConnectionError({ message: 'SpekoTTS: the router closed the session before utterance.done' }));
+            return;
+          }
           emit(bstream.flush());
           finish();
           return;

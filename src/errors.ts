@@ -294,3 +294,17 @@ export function toFrameworkApiError(err: unknown): APIError {
 
   return new APIConnectionError({ message, options: { retryable: true } });
 }
+
+/**
+ * The framework error for a failed SDK call whose caller signal is still
+ * live. An `AbortError` then comes from the SDK's own request deadline
+ * (it calls a bare `abort()`), so it is a timeout, not an interruption.
+ * @internal
+ */
+export function sdkFailure(err: unknown): APIError {
+  if (isAbortError(err)) {
+    const message = err instanceof Error ? err.message : String(err);
+    return new APITimeoutError({ message: `Speko: the request deadline passed (${message})`, options: { retryable: true } });
+  }
+  return toFrameworkApiError(err);
+}

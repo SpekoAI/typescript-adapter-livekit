@@ -4,7 +4,7 @@ import type { AudioFrame } from '@livekit/rtc-node';
 import type { Routing, Speko } from '@spekoai/sdk';
 
 import { framesToWav } from './audio.js';
-import { toFrameworkApiError } from './errors.js';
+import { sdkFailure } from './errors.js';
 import { routingWire, validateLanguage, validateRouting } from './routing.js';
 import {
   defaultCreateWebSocket,
@@ -155,7 +155,14 @@ export class SpekoSTT extends stt.STT {
       // loop engages (a transient blip retries instead of closing the call).
       // Only the framework's signal means barge-in; an SDK deadline's abort is a fault.
       if (abortSignal?.aborted) throw err;
-      throw toFrameworkApiError(err);
+      const error = sdkFailure(err);
+      // LiveKit's batch path (StreamAdapter) logs a thrown recognize error and
+      // moves on, so without this event the lost utterance would be invisible.
+      // Recoverable: the call goes on with the next utterance.
+      if (this.listenerCount('error') > 0) {
+        this.emit('error', { type: 'stt_error', timestamp: Date.now(), label: this.label, error, recoverable: true });
+      }
+      throw error;
     }
 
     const segments = result.segments ?? [];
@@ -285,6 +292,12 @@ export interface ReconnectPolicy {
    * instead of silently degrading the call forever.
    */
   maxLifetime: number;
+  /**
+   * After `input.commit` or `session.close`, the router must keep answering:
+   * a socket silent this long while an answer is owed is failed. Plain
+   * microphone silence arms no timer.
+   */
+  responseTimeoutMs: number;
 }
 
 export const DEFAULT_RECONNECT_POLICY: ReconnectPolicy = {
@@ -294,6 +307,7 @@ export const DEFAULT_RECONNECT_POLICY: ReconnectPolicy = {
   healthyMs: 10_000,
   openTimeoutMs: 10_000,
   maxLifetime: 50,
+  responseTimeoutMs: 15_000,
 };
 
 /** A reconnect failure the run loop must NOT retry (permanent close code). */
@@ -560,6 +574,9 @@ export class SpekoSpeechStream extends stt.SpeechStream {
       let opened = false;
       let openTimer: ReturnType<typeof setTimeout>;
       let readyTimer: ReturnType<typeof setTimeout> | undefined;
+      // The control the router still owes an answer to, and its deadline.
+      let awaiting: 'input.commit' | 'session.close' | undefined;
+      let responseTimer: ReturnType<typeof setTimeout> | undefined;
       let markReady: () => void = () => {};
       let markStopped: () => void = () => {};
       const ready = new Promise<void>((r) => {
@@ -572,6 +589,7 @@ export class SpekoSpeechStream extends stt.SpeechStream {
       const cleanup = () => {
         clearTimeout(openTimer);
         clearTimeout(readyTimer);
+        clearTimeout(responseTimer);
         this.#stopConnection = undefined;
         markStopped();
         ws.onopen = null;
@@ -609,6 +627,19 @@ export class SpekoSpeechStream extends stt.SpeechStream {
         }
       }, this.#policy.openTimeoutMs);
       unrefTimer(openTimer);
+
+      /** (Re)arm the deadline for the router's next frame while `control` is unanswered. */
+      const expectAnswer = (control: 'input.commit' | 'session.close') => {
+        if (settled) return;
+        awaiting = control;
+        clearTimeout(responseTimer);
+        const ms = this.#policy.responseTimeoutMs;
+        responseTimer = setTimeout(() => {
+          if (inputFinished) endedWithoutClosed(`got no answer to ${control} within ${ms}ms`);
+          else fail(new Error(`Speko streaming STT: no answer to ${control} within ${ms}ms`));
+        }, ms);
+        unrefTimer(responseTimer);
+      };
 
       const sendFrame = (frame: AudioFrame) => {
         ws.send(pcmBytes(frame));
@@ -674,6 +705,7 @@ export class SpekoSpeechStream extends stt.SpeechStream {
             if (value === stt.SpeechStream.FLUSH_SENTINEL) {
               if (sttFlushEndpointEnabled() && ws.readyState === WS_OPEN) {
                 ws.send(JSON.stringify({ type: 'input.commit' }));
+                if (awaiting !== 'session.close') expectAnswer('input.commit');
               }
               continue;
             }
@@ -687,6 +719,7 @@ export class SpekoSpeechStream extends stt.SpeechStream {
           if (inputFinished && ws.readyState === WS_OPEN) {
             // The router finishes outstanding transcripts, then sends session.closed.
             ws.send(JSON.stringify({ type: 'session.close' }));
+            expectAnswer('session.close');
           }
         } catch (err) {
           // A failure pumping audio (e.g. send on a closing socket) is
@@ -709,6 +742,8 @@ export class SpekoSpeechStream extends stt.SpeechStream {
         } catch {
           return;
         }
+        // Any frame is progress toward the owed answer.
+        if (awaiting !== undefined) expectAnswer(awaiting);
         switch (frame['type']) {
           case 'session.ready':
             clearTimeout(readyTimer);
@@ -720,6 +755,11 @@ export class SpekoSpeechStream extends stt.SpeechStream {
           case 'transcript.final':
             // An interim final closes part of a segment still being spoken.
             this.#emitTranscript(frame['text'], true, frame['segments'], frame['interim'] === true);
+            if (awaiting === 'input.commit' && frame['interim'] !== true) {
+              // The commit is answered.
+              awaiting = undefined;
+              clearTimeout(responseTimer);
+            }
             return;
           case 'session.closed':
             if (inputFinished) {
@@ -732,6 +772,15 @@ export class SpekoSpeechStream extends stt.SpeechStream {
           case 'error': {
             const body = (frame['error'] ?? {}) as RouterErrorBody;
             const detail = `${body.code ?? 'unknown'}: ${body.message ?? 'no message'}`;
+            if (inputFinished) {
+              // The audio is consumed: a new session could not resend it, so
+              // report the loss once instead of reconnecting to nothing.
+              this.#surfaceSessionError(
+                new Error(`Speko streaming STT failed after the input ended (${detail}); the last words may be lost`),
+              );
+              settle(true);
+              return;
+            }
             this.#log(`[phase=retrying] router error frame: ${detail}`);
             // The router says whether the same session could succeed again;
             // a non-retryable error (auth, credit, invalid config) never will.

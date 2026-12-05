@@ -1,4 +1,4 @@
-import { initializeLogger, stt } from '@livekit/agents';
+import { APITimeoutError, initializeLogger, stt } from '@livekit/agents';
 import { AudioFrame } from '@livekit/rtc-node';
 import type { Speko, TranscribeOptions, TranscribeResult } from '@spekoai/sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -91,6 +91,19 @@ describe('SpekoSTT batch', () => {
     expect(transcribe.mock.calls[0]![1].signal).toBe(controller.signal);
   });
 
+  it('classifies an SDK deadline under a live signal as a timeout and reports it as a recoverable STT error', async () => {
+    const { speko, transcribe } = makeFakeSpeko();
+    transcribe.mockRejectedValueOnce(new DOMException('This operation was aborted', 'AbortError'));
+    const sttImpl = new SpekoSTT({ speko, language: 'en' });
+    const errors: { error: Error; recoverable: boolean }[] = [];
+    sttImpl.on('error', (e) => errors.push(e));
+    const err = await recognize(sttImpl, makeFrame(), new AbortController().signal).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(APITimeoutError);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]!.error).toBe(err);
+    expect(errors[0]!.recoverable).toBe(true);
+  });
+
   it('refuses keywords, which the router takes only on streaming', () => {
     const { speko } = makeFakeSpeko();
     expect(() => new SpekoSTT({ speko, language: 'en', keywords: ['Speko'] })).toThrow(/keywords need streaming/);
@@ -120,7 +133,7 @@ describe('SpekoSTT streaming construction', () => {
   it('refuses a router host or key the socket must not use, and an unknown routing mode', () => {
     const { speko } = makeFakeSpeko();
     const base = { speko, language: 'en', streaming: true as const };
-    for (const routerUrl of ['http://', 'router.example.test', 'ftp://router.example.test']) {
+    for (const routerUrl of ['http://', 'router.example.test', 'ftp://router.example.test', 'https:///relay']) {
       expect(() => new SpekoSTT({ ...base, routerUrl, apiKey: KEY }), routerUrl).toThrow(/routerUrl must be/);
     }
     expect(() => new SpekoSTT({ ...base, routerUrl: ROUTER, apiKey: 'sk_live_x' })).toThrow(/sk_speko_/);
@@ -642,6 +655,65 @@ describe('SpekoSpeechStream', () => {
     await done;
     expect(errors).toHaveLength(1);
     expect(errors[0]!.error.message).toMatch(/before session.closed/);
+  });
+
+  it('reports a router error after the input ended once, without reconnecting', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws) => {
+      readyOnConfigure(ws);
+      const send = ws.send;
+      ws.send = (data) => {
+        send(data);
+        if (typeof data === 'string' && (JSON.parse(data) as { type?: string }).type === 'session.close') {
+          ws.deliver({ type: 'error', error: { code: 'provider_error', message: 'no final', retryable: true } });
+        }
+      };
+      ws.open();
+    });
+    const sttImpl = makeStt();
+    const errors: { error: Error }[] = [];
+    sttImpl.on('error', (e) => errors.push(e));
+    const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, maxConsecutive: 5 } }, sttImpl);
+    const { done } = collect(stream);
+    stream.pushFrame(speechFrame());
+    stream.endInput();
+    await done;
+    expect(sockets).toHaveLength(1);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]!.error.message).toMatch(/provider_error/);
+  });
+
+  it('fails a session that accepts session.close and then stays silent', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws) => {
+      readyOnConfigure(ws);
+      ws.open();
+    });
+    const sttImpl = makeStt();
+    const errors: { error: Error }[] = [];
+    sttImpl.on('error', (e) => errors.push(e));
+    const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, responseTimeoutMs: 50 } }, sttImpl);
+    const { done } = collect(stream);
+    stream.pushFrame(speechFrame());
+    stream.endInput();
+    await done;
+    expect(sockets).toHaveLength(1);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]!.error.message).toMatch(/no answer to session.close/);
+  });
+
+  it('reconnects when an input.commit goes unanswered, but not on plain silence', async () => {
+    process.env.SPEKO_STT_FLUSH_ENDPOINT = 'true';
+    const { sockets, createWebSocket } = scriptedFactory((ws) => {
+      readyOnConfigure(ws);
+      ws.open();
+    });
+    const stream = makeStream(createWebSocket, { reconnect: { ...fastReconnect, responseTimeoutMs: 50, maxConsecutive: 5 } });
+    stream.pushFrame(speechFrame());
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(sockets).toHaveLength(1);
+    stream.flush();
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThanOrEqual(2), { timeout: 2000, interval: 5 });
+    expect(sockets[0]!.texts.map((t) => t['type'])).toContain('input.commit');
+    stream.close();
   });
 
   it('fails a connection whose session.ready never comes, and reconnects', async () => {

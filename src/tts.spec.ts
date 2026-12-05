@@ -258,6 +258,19 @@ describe('SpekoTTS', () => {
     ]);
   });
 
+  it('refuses a session.closed that comes before utterance.done, and never retries it after audio', async () => {
+    const { createWebSocket } = fakeRouter((ws, frame) => {
+      if (frame['type'] === 'session.configure') ws.deliver({ type: 'session.ready', request_id: 'r', route: {} });
+      if (frame['type'] === 'input.commit') {
+        ws.audio(silentPcm(24_000, 40));
+        ws.deliver({ type: 'session.closed', usage: {} });
+      }
+    });
+    const err = await failure(createWebSocket);
+    expect((err as Error).message).toMatch(/before utterance.done/);
+    expect(ttsFailure(err, true).retryable).toBe(false);
+  });
+
   it('a barge-in before utterance.done sends input.cancel, never session.close, and ends quietly', async () => {
     const controller = new AbortController();
     const { sockets, createWebSocket } = fakeRouter((ws, frame) => {
@@ -320,7 +333,7 @@ describe('SpekoTTS', () => {
       expect(() => makeTts(createWebSocket, { sampleRate })).toThrow(/sampleRate/);
     }
     expect(() => makeTts(createWebSocket, { language: '' })).toThrow(/language is required/);
-    for (const routerUrl of ['', 'http://', 'router.example.test']) {
+    for (const routerUrl of ['', 'http://', 'router.example.test', 'https:///relay']) {
       expect(() => makeTts(createWebSocket, { routerUrl }), routerUrl).toThrow(/routerUrl must be/);
     }
     expect(() => makeTts(createWebSocket, { apiKey: 'sk_live_x' })).toThrow(/sk_speko_/);

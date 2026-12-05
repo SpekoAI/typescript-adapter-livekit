@@ -1,4 +1,4 @@
-import { initializeLogger, llm } from '@livekit/agents';
+import { APITimeoutError, initializeLogger, llm } from '@livekit/agents';
 import { type CompleteParams, type CompleteStreamEvent, type Speko, SpekoApiError } from '@spekoai/sdk';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -210,6 +210,7 @@ describe('SpekoLLM', () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(aborted).toEqual([]);
     expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(APITimeoutError);
   });
 
   it('sends maxTokens as max_output_tokens and omits unset routing, tools and temperature', async () => {

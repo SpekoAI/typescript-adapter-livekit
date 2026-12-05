@@ -8,7 +8,7 @@ import type {
   StopReason,
 } from '@spekoai/sdk';
 
-import { isAbortError, SpekoAdapterError, toFrameworkApiError } from './errors.js';
+import { isAbortError, sdkFailure, SpekoAdapterError } from './errors.js';
 import { validateRouting } from './routing.js';
 
 export { SpekoAdapterError };
@@ -48,10 +48,10 @@ export interface SpekoLLMOptions {
 /**
  * LiveKit Agents LLM adapter on the Speko router
  * (`POST /v1/llm/responses` streamed, through `speko.completeStream`).
- * Text deltas are queued as they arrive; function calls are queued when the
- * router completes each call item. The router has no tool choice and no
+ * Text deltas are queued as they arrive; function calls are queued once the
+ * router completes the whole response. The router has no tool choice and no
  * parallel-call switch, so LiveKit's `toolChoice` and `parallelToolCalls` are
- * not sent.
+ * not sent; `toolChoice: 'none'` sends no tools.
  */
 export class SpekoLLM extends llm.LLM {
   readonly #options: SpekoLLMOptions;
@@ -166,7 +166,7 @@ class SpekoLLMStream extends llm.LLMStream {
       // A classified APIError lets the framework's retry loop re-issue the turn,
       // unless output already reached LiveKit: a retry would say it again or
       // run the tool again.
-      const error = toFrameworkApiError(err);
+      const error = sdkFailure(err);
       if (this.#outputQueued && error.retryable) {
         throw new APIError(`${error.message} (after output started; not retried)`, { retryable: false });
       }
