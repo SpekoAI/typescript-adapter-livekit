@@ -23,7 +23,8 @@ export function validateRouting(routing: Routing | undefined, who: string): void
   if (mode !== 'auto' && mode !== 'explicit') {
     throw new Error(`${who}: routing.mode must be 'auto' or 'explicit', got ${JSON.stringify(mode)}`);
   }
-  if (mode === 'explicit' && (typeof routing.model !== 'string' || routing.model === '')) {
+  const model = (routing as { model?: unknown }).model;
+  if (mode === 'explicit' && (typeof model !== 'string' || model === '')) {
     throw new Error(`${who}: explicit routing needs a model`);
   }
 }
