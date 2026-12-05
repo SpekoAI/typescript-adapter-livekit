@@ -303,7 +303,8 @@ export function toFrameworkApiError(err: unknown): APIError {
  * @internal
  */
 export function sdkFailure(err: unknown): APIError {
-  if (err instanceof SpekoConfigError) {
+  // By name too: the client may come from another copy of the SDK.
+  if (err instanceof SpekoConfigError || (err instanceof Error && err.name === 'SpekoConfigError')) {
     // A local misconfiguration fails every call the same way.
     return new APIError(err.message, { retryable: false });
   }

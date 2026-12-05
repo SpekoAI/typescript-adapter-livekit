@@ -370,6 +370,40 @@ describe('SpekoTTS', () => {
     expect(sockets[0]!.headers['Authorization']).toBe('Bearer sk_speko_test');
   });
 
+  it('reads accessor-backed options once and sends exactly what it validated', async () => {
+    const { sockets, createWebSocket } = fakeRouter(speaking([silentPcm(24_000, 20)]));
+    const parent = makeTts(createWebSocket);
+    // A key behind a prototype getter, as a config class would have it.
+    class Config {
+      routerUrl = ROUTER;
+      language = 'en';
+      createWebSocket = createWebSocket;
+      get apiKey(): string {
+        return 'sk_speko_test';
+      }
+    }
+    // A host that changes after its first read.
+    let reads = 0;
+    const shifty = {
+      apiKey: 'sk_speko_test',
+      language: 'en',
+      createWebSocket,
+      get routerUrl(): string {
+        reads += 1;
+        return reads === 1 ? ROUTER : 'https://elsewhere.example.test';
+      },
+    };
+    for (const options of [new Config(), shifty] as SpekoTTSOptions[]) {
+      const direct = new SpekoTTSChunkedStream({ text: 'hi', tts: parent, options, sampleRate: 24_000 });
+      for await (const _ of direct) void _;
+      const ws = sockets[sockets.length - 1]!;
+      expect(ws.url).toBe('wss://router.example.test/v1/tts/stream');
+      expect(ws.headers['Authorization']).toBe('Bearer sk_speko_test');
+    }
+    expect(reads).toBe(1);
+    expect(sockets).toHaveLength(2);
+  });
+
   it('throws on stream(): it synthesizes one sentence per session', () => {
     const { createWebSocket } = fakeRouter(() => {});
     expect(() => makeTts(createWebSocket).stream()).toThrow(/StreamAdapter/);

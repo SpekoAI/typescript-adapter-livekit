@@ -64,6 +64,27 @@ export interface SpekoTTSOptions {
 }
 
 /**
+ * Each supported option read exactly once into a frozen plain object, so the
+ * values that are validated are the values that are sent, whatever the
+ * caller's object is (accessors, a class instance, later mutation).
+ */
+function snapshotOptions(options: SpekoTTSOptions): Readonly<SpekoTTSOptions> {
+  const { routerUrl, apiKey, language, routing, voice, providerOptions, sampleRate, sessionId, createWebSocket } =
+    options;
+  return Object.freeze({
+    routerUrl,
+    apiKey,
+    language,
+    ...(routing !== undefined && { routing }),
+    ...(voice !== undefined && { voice }),
+    ...(providerOptions !== undefined && { providerOptions }),
+    ...(sampleRate !== undefined && { sampleRate }),
+    ...(sessionId !== undefined && { sessionId }),
+    ...(createWebSocket !== undefined && { createWebSocket }),
+  });
+}
+
+/**
  * LiveKit Agents TTS adapter on the Speko router's streaming synthesis
  * (`GET /v1/tts/stream`). Each sentence is one router session:
  * `session.configure`, then the text as one committed utterance after
@@ -79,7 +100,8 @@ export class SpekoTTS extends tts.TTS {
   readonly #options: SpekoTTSOptions;
   readonly #sampleRate: number;
 
-  constructor(options: SpekoTTSOptions) {
+  constructor(input: SpekoTTSOptions) {
+    const options = snapshotOptions(input);
     validateLanguage(options.language);
     validateRouterTarget(options.routerUrl, options.apiKey, 'SpekoTTS');
     validateRouting(options.routing, 'SpekoTTS');
@@ -88,8 +110,7 @@ export class SpekoTTS extends tts.TTS {
       throw new Error('SpekoTTS: sampleRate must be a whole number from 8000 to 192000');
     }
     super(sampleRate, NUM_CHANNELS, { streaming: false });
-    // A copy, so the validated host and key cannot be swapped after construction.
-    this.#options = Object.freeze({ ...options });
+    this.#options = options;
     this.#sampleRate = sampleRate;
   }
 
@@ -156,8 +177,8 @@ export class SpekoTTSChunkedStream extends tts.ChunkedStream {
   constructor(args: SpekoTTSChunkedStreamArgs) {
     // Exported, so it can be built without SpekoTTS: check and copy the exact
     // host and key this stream will send the upgrade to, before its task starts.
-    validateRouterTarget(args.options.routerUrl, args.options.apiKey, 'SpekoTTSChunkedStream');
-    const options = Object.freeze({ ...args.options });
+    const options = snapshotOptions(args.options);
+    validateRouterTarget(options.routerUrl, options.apiKey, 'SpekoTTSChunkedStream');
     super(args.text, args.tts, args.connOptions, args.abortSignal);
     this.#options = options;
     this.#sampleRate = args.sampleRate;
