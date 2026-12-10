@@ -104,7 +104,7 @@ export class SpekoSTT extends stt.STT {
 
   constructor(options: SpekoSTTOptions) {
     const { streaming = false, diarization, languageIdentification, keywords, routing } = options;
-    const selectedRouting = routing === undefined ? undefined : { ...routing };
+    const selectedRouting = snapshotRouting(routing);
     super({ streaming, interimResults: streaming, alignedTranscript: !streaming && options.wordTimestamps === true ? 'word' : false });
     validateLanguage(options.language);
     if (!streaming && languageIdentification) {
@@ -299,6 +299,25 @@ interface RouterSegment {
   language?: string;
 }
 
+function snapshotRouting(routing: Routing | undefined): Routing | undefined {
+  if (routing === undefined) return undefined;
+  const mode = routing.mode;
+  if (mode === 'explicit') {
+    const { provider, model } = routing;
+    return { mode, model, ...(provider !== undefined && { provider }) };
+  }
+  if (mode === 'auto') {
+    const { objective, allow_providers, deny_providers } = routing;
+    return {
+      mode,
+      ...(objective !== undefined && { objective }),
+      ...(allow_providers !== undefined && { allow_providers: [...allow_providers] }),
+      ...(deny_providers !== undefined && { deny_providers: [...deny_providers] }),
+    };
+  }
+  throw new Error(`SpekoSTT: routing.mode must be 'auto' or 'explicit', got ${JSON.stringify(mode)}`);
+}
+
 function streamingRouting(routing: Routing | undefined, pricedOptions: boolean, languageIdentification: boolean): Routing | undefined {
   if (routing?.mode === 'explicit') {
     let provider = routing.provider?.trim().toLowerCase() ?? '';
@@ -317,17 +336,10 @@ function streamingRouting(routing: Routing | undefined, pricedOptions: boolean, 
     }
   }
   if (languageIdentification) throw new Error('SpekoSTT: spoken language identification requires an explicit Soniox stt-rt-v5 or stt-rt-v6 model.');
-  if (!routing && !pricedOptions) return undefined;
+  if (!pricedOptions) return routing;
   const auto = routing?.mode === 'auto' ? routing : undefined;
-  const denyProviders = new Set(auto?.deny_providers);
   // A router key alone does not establish BYOK for an unpriced managed option.
-  if (pricedOptions) denyProviders.add('deepgram');
-  return {
-    ...auto,
-    mode: 'auto',
-    ...(auto?.allow_providers && { allow_providers: [...auto.allow_providers] }),
-    ...(auto?.deny_providers || pricedOptions ? { deny_providers: [...denyProviders] } : {}),
-  };
+  return { ...auto, mode: 'auto', deny_providers: [...new Set([...(auto?.deny_providers ?? []), 'deepgram'])] };
 }
 
 function batchSpeaker(segments: RouterSegment[]): string | undefined {

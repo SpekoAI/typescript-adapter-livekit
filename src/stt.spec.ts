@@ -321,6 +321,20 @@ describe('SpekoSpeechStream', () => {
 
   const finals = (got: stt.SpeechEvent[]) => got.filter((e) => e.type === stt.SpeechEventType.FINAL_TRANSCRIPT);
 
+  it('preserves a class-backed provider allowlist on the outgoing stream', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws) => { readyOnConfigure(ws); ws.open(); });
+    class RoutingConfig {
+      readonly mode = 'auto' as const;
+      get allow_providers() { return ['soniox']; }
+    }
+    const stream = makeStt({ createWebSocket, routing: new RoutingConfig(), keywords: ['Speko'] }).stream();
+    stream.pushFrame(speechFrame());
+    await vi.waitFor(() => expect(sockets[0]?.texts[0]).toMatchObject({
+      routing: { mode: 'auto', allow_providers: ['soniox'], deny_providers: ['deepgram'] },
+    }));
+    stream.close();
+  });
+
   it('configures the stream with the same diarization value it checked', async () => {
     const { sockets, createWebSocket } = scriptedFactory((ws) => { readyOnConfigure(ws); ws.open(); });
     let reads = 0;
