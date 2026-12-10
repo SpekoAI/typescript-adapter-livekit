@@ -17,6 +17,7 @@ export {
   type SpekoLLMGenerationInfo,
   type SpekoLLMOptions,
 } from './llm.js';
+export { loadRegisteredTools, type RegisteredToolHandler } from './registered-tools.js';
 export { type Routing, routingWire, validateLanguage } from './routing.js';
 export { SpekoSTT, type SpekoSTTOptions, sttFlushEndpointEnabled } from './stt.js';
 export { SpekoTTS, SpekoTTSChunkedStream, type SpekoTTSOptions } from './tts.js';
