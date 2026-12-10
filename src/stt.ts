@@ -104,7 +104,7 @@ export class SpekoSTT extends stt.STT {
 
   constructor(options: SpekoSTTOptions) {
     const streaming = options.streaming ?? false;
-    super({ streaming, interimResults: streaming, alignedTranscript: !streaming && options.wordTimestamps === true });
+    super({ streaming, interimResults: streaming, alignedTranscript: !streaming && options.wordTimestamps === true ? 'word' : false });
     validateLanguage(options.language);
     if (!streaming && options.languageIdentification) {
       throw new Error('SpekoSTT: spoken language identification needs streaming mode.');

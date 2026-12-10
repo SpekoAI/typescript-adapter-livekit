@@ -109,7 +109,7 @@ describe('SpekoSTT batch', () => {
     const adapter = new SpekoSTT({
       speko, language: 'en', keywords: ['Speko'], diarization: true, wordTimestamps: true,
     });
-    expect(adapter.capabilities.alignedTranscript).toBe(true);
+    expect(adapter.capabilities.alignedTranscript).toBe('word');
     await recognize(adapter, makeFrame());
     expect(transcribe.mock.calls[0]?.[1]?.options).toEqual({
       keywords: ['Speko'], diarization: true, word_timestamps: true,
