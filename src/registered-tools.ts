@@ -2,6 +2,8 @@ import { llm } from '@livekit/agents';
 import type { Speko } from '@spekoai/sdk';
 
 /** A worker-owned executor. Validate arguments and authorize side effects in this handler. */
+type JsonSchema = Exclude<llm.FunctionTool['parameters'], { _output: unknown } | { '~standard': unknown }>;
+
 export type RegisteredToolHandler = (
   args: Parameters<llm.FunctionTool['execute']>[0],
   context: llm.ToolOptions & { agentId: string; toolId: string },
@@ -22,10 +24,10 @@ export async function loadRegisteredTools(
   return registered.flatMap((definition) => {
     const handler = handlers.get(definition.name);
     if (!handler) return [];
-    return [llm.tool<unknown, llm.FunctionTool['parameters']>({
+    return [llm.tool<unknown, JsonSchema>({
       name: definition.name,
       description: definition.description,
-      parameters: definition.parameters as llm.FunctionTool['parameters'],
+      parameters: definition.parameters as JsonSchema,
       execute: (args, context) => handler(args, { ...context, agentId, toolId: definition.id }),
     })];
   });
