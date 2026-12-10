@@ -126,7 +126,7 @@ export class SpekoSTT extends stt.STT {
     this.#language = options.language;
     this.#routing = streaming ? streamingRouting(options) : options.routing;
     this.#sessionId = options.sessionId;
-    this.#keywords = options.keywords && options.keywords.length > 0 ? options.keywords : undefined;
+    this.#keywords = options.keywords?.length ? [...options.keywords] : undefined;
     this.#streaming = streaming;
     this.#diarization = options.diarization === true;
     this.#languageIdentification = options.languageIdentification === true;
@@ -298,18 +298,35 @@ interface RouterSegment {
 
 function streamingRouting(options: SpekoSTTOptions): Routing | undefined {
   const routing = options.routing;
-  const explicitProvider = routing?.mode === 'explicit' ? (routing.provider ?? routing.model.split('/')[0])?.trim().toLowerCase() : undefined;
-  const explicitModel = routing?.mode === 'explicit' ? routing.model.split('/').at(-1)?.trim() : undefined;
-  if (options.languageIdentification && (explicitProvider !== 'soniox' || !/^stt-rt-v[56]$/.test(explicitModel ?? ''))) {
-    throw new Error('SpekoSTT: spoken language identification requires an explicit Soniox stt-rt-v5 or stt-rt-v6 model.');
-  }
-  if (!options.diarization && !options.keywords?.length) return routing;
-  // Managed Deepgram has no priced live keyword or diarization variant. A router key alone does not establish BYOK.
+  const pricedOptions = options.diarization || Boolean(options.keywords?.length);
   if (routing?.mode === 'explicit') {
-    if (explicitProvider === 'deepgram') throw new Error('SpekoSTT: Deepgram live keywords and diarization require priced route support.');
-    return routing;
+    let provider = routing.provider?.trim().toLowerCase() ?? '';
+    let model = routing.model.trim();
+    const separator = model.indexOf('/');
+    const prefix = model.slice(0, separator).trim().toLowerCase();
+    const remainder = model.slice(separator + 1).trim();
+    // A combined pin claims only the first component as a provider.
+    if (separator > 0 && prefix && remainder && (!provider || provider === prefix)) {
+      provider ||= prefix;
+      model = remainder;
+    }
+    if (pricedOptions && provider === 'deepgram') throw new Error('SpekoSTT: Deepgram live keywords and diarization require priced route support.');
+    if (!options.languageIdentification || provider === 'soniox' && /^stt-rt-v[56]$/.test(model)) {
+      return { mode: 'explicit', provider, model };
+    }
   }
-  return { ...routing, mode: 'auto', deny_providers: [...new Set([...(routing?.deny_providers ?? []), 'deepgram'])] };
+  if (options.languageIdentification) throw new Error('SpekoSTT: spoken language identification requires an explicit Soniox stt-rt-v5 or stt-rt-v6 model.');
+  if (!routing && !pricedOptions) return undefined;
+  const auto = routing?.mode === 'auto' ? routing : undefined;
+  const denyProviders = new Set(auto?.deny_providers);
+  // A router key alone does not establish BYOK for an unpriced managed option.
+  if (pricedOptions) denyProviders.add('deepgram');
+  return {
+    ...auto,
+    mode: 'auto',
+    ...(auto?.allow_providers && { allow_providers: [...auto.allow_providers] }),
+    ...(auto?.deny_providers || pricedOptions ? { deny_providers: [...denyProviders] } : {}),
+  };
 }
 
 function batchSpeaker(segments: RouterSegment[]): string | undefined {

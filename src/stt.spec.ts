@@ -321,6 +321,26 @@ describe('SpekoSpeechStream', () => {
 
   const finals = (got: stt.SpeechEvent[]) => got.filter((e) => e.type === stt.SpeechEventType.FINAL_TRANSCRIPT);
 
+  it('copies and normalizes the same routing pin it validates before opening the public stream', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws) => { readyOnConfigure(ws); ws.open(); });
+    expect(() => makeStt({ createWebSocket, diarization: true,
+      routing: { mode: 'explicit', provider: '', model: 'deepgram/nova-3' } })).toThrow(/priced route/);
+    expect(() => makeStt({ createWebSocket, languageIdentification: true,
+      routing: { mode: 'explicit', provider: 'soniox', model: 'soniox/other/stt-rt-v6' } })).toThrow(/explicit Soniox/);
+    const routing = { mode: 'explicit' as const, provider: '', model: 'soniox/stt-rt-v6' };
+    const keywords = ['Speko'];
+    const adapter = makeStt({ createWebSocket, routing, keywords, languageIdentification: true });
+    routing.model = 'deepgram/nova-3';
+    keywords.push('changed');
+    const stream = adapter.stream();
+    stream.pushFrame(speechFrame());
+    await vi.waitFor(() => expect(sockets[0]?.texts[0]).toMatchObject({
+      type: 'session.configure', routing: { mode: 'explicit', provider: 'soniox', model: 'stt-rt-v6' },
+      options: { keywords: ['Speko'], language_identification: true },
+    }), { timeout: 2000, interval: 5 });
+    stream.close();
+  });
+
   it('opens /v1/stt/stream with auth, the adapter User-Agent and a new Idempotency-Key per connection', async () => {
     const { sockets, createWebSocket } = scriptedFactory((ws, attempt) => {
       if (attempt === 1) ws.onclose?.({ code: 1006 });
