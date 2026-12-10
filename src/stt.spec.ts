@@ -321,6 +321,22 @@ describe('SpekoSpeechStream', () => {
 
   const finals = (got: stt.SpeechEvent[]) => got.filter((e) => e.type === stt.SpeechEventType.FINAL_TRANSCRIPT);
 
+  it('configures the stream with the same diarization value it checked', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws) => { readyOnConfigure(ws); ws.open(); });
+    let reads = 0;
+    const adapter = new SpekoSTT({
+      speko: makeFakeSpeko().speko, language: 'en', streaming: true, routerUrl: ROUTER, apiKey: KEY, createWebSocket,
+      routing: { mode: 'explicit', provider: 'deepgram', model: 'nova-3' },
+      get diarization() { return ++reads > 1; },
+    });
+    const stream = adapter.stream();
+    stream.pushFrame(speechFrame());
+    await vi.waitFor(() => expect(sockets[0]?.texts[0]?.['type']).toBe('session.configure'));
+    expect(sockets[0]?.texts[0]?.['options']).toBeUndefined();
+    expect(reads).toBe(1);
+    stream.close();
+  });
+
   it('copies and normalizes the same routing pin it validates before opening the public stream', async () => {
     const { sockets, createWebSocket } = scriptedFactory((ws) => { readyOnConfigure(ws); ws.open(); });
     expect(() => makeStt({ createWebSocket, diarization: true,

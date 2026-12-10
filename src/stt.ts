@@ -103,16 +103,17 @@ export class SpekoSTT extends stt.STT {
   readonly #activeStreams = new Set<SpekoSpeechStream>();
 
   constructor(options: SpekoSTTOptions) {
-    const streaming = options.streaming ?? false;
+    const { streaming = false, diarization, languageIdentification, keywords, routing } = options;
+    const selectedRouting = routing === undefined ? undefined : { ...routing };
     super({ streaming, interimResults: streaming, alignedTranscript: !streaming && options.wordTimestamps === true ? 'word' : false });
     validateLanguage(options.language);
-    if (!streaming && options.languageIdentification) {
+    if (!streaming && languageIdentification) {
       throw new Error('SpekoSTT: spoken language identification needs streaming mode.');
     }
     if (streaming && options.wordTimestamps) {
       throw new Error('SpekoSTT: word timings need batch mode.');
     }
-    validateRouting(options.routing, 'SpekoSTT');
+    validateRouting(selectedRouting, 'SpekoSTT');
     if (streaming) {
       if (!options.routerUrl || !options.apiKey) {
         throw new Error(
@@ -124,15 +125,17 @@ export class SpekoSTT extends stt.STT {
     }
     this.#speko = options.speko;
     this.#language = options.language;
-    this.#routing = streaming ? streamingRouting(options) : options.routing;
     this.#sessionId = options.sessionId;
-    this.#keywords = options.keywords?.length ? [...options.keywords] : undefined;
+    this.#keywords = keywords?.length ? [...keywords] : undefined;
     this.#streaming = streaming;
-    this.#diarization = options.diarization === true;
-    this.#languageIdentification = options.languageIdentification === true;
+    this.#diarization = diarization === true;
+    this.#languageIdentification = languageIdentification === true;
+    this.#routing = streaming
+      ? streamingRouting(selectedRouting, this.#diarization || Boolean(this.#keywords), this.#languageIdentification)
+      : selectedRouting;
     const batchOptions = {
       ...(this.#keywords && { keywords: [...this.#keywords] }),
-      ...(options.diarization && { diarization: true }),
+      ...(this.#diarization && { diarization: true }),
       ...(options.wordTimestamps && { word_timestamps: true }),
     };
     this.#batchOptions = !streaming && Object.keys(batchOptions).length ? batchOptions : undefined;
@@ -296,9 +299,7 @@ interface RouterSegment {
   language?: string;
 }
 
-function streamingRouting(options: SpekoSTTOptions): Routing | undefined {
-  const routing = options.routing;
-  const pricedOptions = options.diarization || Boolean(options.keywords?.length);
+function streamingRouting(routing: Routing | undefined, pricedOptions: boolean, languageIdentification: boolean): Routing | undefined {
   if (routing?.mode === 'explicit') {
     let provider = routing.provider?.trim().toLowerCase() ?? '';
     let model = routing.model.trim();
@@ -311,11 +312,11 @@ function streamingRouting(options: SpekoSTTOptions): Routing | undefined {
       model = remainder;
     }
     if (pricedOptions && provider === 'deepgram') throw new Error('SpekoSTT: Deepgram live keywords and diarization require priced route support.');
-    if (!options.languageIdentification || provider === 'soniox' && /^stt-rt-v[56]$/.test(model)) {
+    if (!languageIdentification || provider === 'soniox' && /^stt-rt-v[56]$/.test(model)) {
       return { mode: 'explicit', provider, model };
     }
   }
-  if (options.languageIdentification) throw new Error('SpekoSTT: spoken language identification requires an explicit Soniox stt-rt-v5 or stt-rt-v6 model.');
+  if (languageIdentification) throw new Error('SpekoSTT: spoken language identification requires an explicit Soniox stt-rt-v5 or stt-rt-v6 model.');
   if (!routing && !pricedOptions) return undefined;
   const auto = routing?.mode === 'auto' ? routing : undefined;
   const denyProviders = new Set(auto?.deny_providers);
