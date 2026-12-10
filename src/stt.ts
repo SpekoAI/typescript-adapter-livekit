@@ -309,7 +309,7 @@ function snapshotRouting(routing: Routing | undefined): Routing | undefined {
     if (separator <= 0 || separator === model.length - 1) {
       throw new Error('SpekoSTT: an explicit route needs a provider and model.');
     }
-    return { mode, model: `${model.slice(0, separator)}/${model.slice(separator + 1)}` };
+    return { mode, model: model as `${string}/${string}` };
   }
   if (mode === 'auto') {
     const { objective, allow_providers, deny_providers } = routing;
