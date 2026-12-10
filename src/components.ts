@@ -31,8 +31,11 @@ export interface CreateSpekoComponentsOptions {
   tools?: FunctionTool[];
   /** Optional TTS tuning, fixed for the lifetime of the bundle. */
   ttsOptions?: { sampleRate?: number; providerOptions?: ProviderOptions };
-  /** Domain words to bias STT toward. Streaming STT only (sttStreaming: false with keywords throws). */
+  /** Domain words to bias STT toward on eligible models. */
   sttKeywords?: string[];
+  sttDiarization?: boolean;
+  sttWordTimestamps?: boolean;
+  sttLanguageIdentification?: boolean;
   /**
    * Use the router's streaming STT WebSocket (`GET /v1/stt/stream`) instead of
    * one batch upload per VAD-bounded utterance. Defaults to `true`.
@@ -58,6 +61,13 @@ export interface SpekoComponents {
   llm: SpekoLLM;
   /** TTS on the router's `/v1/tts/stream`, wrapped with `tts.StreamAdapter(..., sentenceTokenizer)`. */
   tts: tts.StreamAdapter;
+}
+
+class BatchSpeechStreamAdapter extends stt.StreamAdapter {
+  constructor(recognizer: SpekoSTT, vad: VAD) {
+    super(recognizer, vad);
+    this.updateCapabilities({ alignedTranscript: recognizer.capabilities.alignedTranscript ?? false });
+  }
 }
 
 /**
@@ -113,6 +123,9 @@ export function createSpekoComponents(options: CreateSpekoComponentsOptions): Sp
     ...(options.sessionId !== undefined && { sessionId: options.sessionId }),
     ...(options.sttKeywords !== undefined &&
       options.sttKeywords.length > 0 && { keywords: options.sttKeywords }),
+    ...(options.sttWordTimestamps !== undefined && { wordTimestamps: options.sttWordTimestamps }),
+    ...(options.sttDiarization !== undefined && { diarization: options.sttDiarization }),
+    ...(options.sttLanguageIdentification !== undefined && { languageIdentification: options.sttLanguageIdentification }),
     ...(sttStreaming && { streaming: true, routerUrl: options.routerUrl, apiKey: options.apiKey }),
   };
   const llmOptions: SpekoLLMOptions = {
@@ -147,7 +160,7 @@ export function createSpekoComponents(options: CreateSpekoComponentsOptions): Sp
   const sentenceTokenizer = options.sentenceTokenizer ?? createDefaultSentenceTokenizer();
 
   return {
-    stt: sttStreaming ? spekoSTT : new stt.StreamAdapter(spekoSTT, options.vad),
+    stt: sttStreaming ? spekoSTT : new BatchSpeechStreamAdapter(spekoSTT, options.vad),
     llm: spekoLLM,
     tts: new tts.StreamAdapter(spekoTTS, sentenceTokenizer),
   };

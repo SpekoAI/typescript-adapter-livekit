@@ -104,10 +104,16 @@ describe('SpekoSTT batch', () => {
     expect(errors[0]!.recoverable).toBe(true);
   });
 
-  it('refuses keywords, which the router takes only on streaming', () => {
-    const { speko } = makeFakeSpeko();
-    expect(() => new SpekoSTT({ speko, language: 'en', keywords: ['Speko'] })).toThrow(/keywords need streaming/);
-    expect(() => new SpekoSTT({ speko, language: 'en', keywords: [] })).not.toThrow();
+  it('forwards opted-in native batch options', async () => {
+    const { speko, transcribe } = makeFakeSpeko();
+    const adapter = new SpekoSTT({
+      speko, language: 'en', keywords: ['Speko'], diarization: true, wordTimestamps: true,
+    });
+    expect(adapter.capabilities.alignedTranscript).toBe('word');
+    await recognize(adapter, makeFrame());
+    expect(transcribe.mock.calls[0]?.[1]?.options).toEqual({
+      keywords: ['Speko'], diarization: true, word_timestamps: true,
+    });
   });
 
   it('throws a clear error when stream() is called directly', () => {
@@ -314,6 +320,56 @@ describe('SpekoSpeechStream', () => {
   }
 
   const finals = (got: stt.SpeechEvent[]) => got.filter((e) => e.type === stt.SpeechEventType.FINAL_TRANSCRIPT);
+
+  it('preserves a class-backed provider allowlist on the outgoing stream', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws) => { readyOnConfigure(ws); ws.open(); });
+    class RoutingConfig {
+      readonly mode = 'auto' as const;
+      get allow_providers() { return ['soniox']; }
+    }
+    const stream = makeStt({ createWebSocket, routing: new RoutingConfig(), keywords: ['Speko'] }).stream();
+    stream.pushFrame(speechFrame());
+    await vi.waitFor(() => expect(sockets[0]?.texts[0]).toMatchObject({
+      routing: { mode: 'auto', allow_providers: ['soniox'], deny_providers: ['deepgram'] },
+    }));
+    stream.close();
+  });
+
+  it('configures the stream with the same diarization value it checked', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws) => { readyOnConfigure(ws); ws.open(); });
+    let reads = 0;
+    const adapter = new SpekoSTT({
+      speko: makeFakeSpeko().speko, language: 'en', streaming: true, routerUrl: ROUTER, apiKey: KEY, createWebSocket,
+      routing: { mode: 'explicit', provider: 'deepgram', model: 'nova-3' },
+      get diarization() { return ++reads > 1; },
+    });
+    const stream = adapter.stream();
+    stream.pushFrame(speechFrame());
+    await vi.waitFor(() => expect(sockets[0]?.texts[0]?.['type']).toBe('session.configure'));
+    expect(sockets[0]?.texts[0]?.['options']).toBeUndefined();
+    expect(reads).toBe(1);
+    stream.close();
+  });
+
+  it('copies and normalizes the same routing pin it validates before opening the public stream', async () => {
+    const { sockets, createWebSocket } = scriptedFactory((ws) => { readyOnConfigure(ws); ws.open(); });
+    expect(() => makeStt({ createWebSocket, diarization: true,
+      routing: { mode: 'explicit', provider: '', model: 'deepgram/nova-3' } })).toThrow(/priced route/);
+    expect(() => makeStt({ createWebSocket, languageIdentification: true,
+      routing: { mode: 'explicit', provider: 'soniox', model: 'soniox/other/stt-rt-v6' } })).toThrow(/explicit Soniox/);
+    const routing = { mode: 'explicit' as const, provider: '', model: 'soniox/stt-rt-v6' };
+    const keywords = ['Speko'];
+    const adapter = makeStt({ createWebSocket, routing, keywords, languageIdentification: true });
+    routing.model = 'deepgram/nova-3';
+    keywords.push('changed');
+    const stream = adapter.stream();
+    stream.pushFrame(speechFrame());
+    await vi.waitFor(() => expect(sockets[0]?.texts[0]).toMatchObject({
+      type: 'session.configure', routing: { mode: 'explicit', provider: 'soniox', model: 'stt-rt-v6' },
+      options: { keywords: ['Speko'], language_identification: true },
+    }), { timeout: 2000, interval: 5 });
+    stream.close();
+  });
 
   it('opens /v1/stt/stream with auth, the adapter User-Agent and a new Idempotency-Key per connection', async () => {
     const { sockets, createWebSocket } = scriptedFactory((ws, attempt) => {
@@ -898,4 +954,35 @@ describe('SpekoSpeechStream', () => {
       audioMsPumped: 100,
     });
   });
+});
+
+it('passes through word times and attributed batch transcript labels', async () => {
+  const { speko } = makeFakeSpeko(transcribeResult({
+    text: 'salut',
+    segments: [{ text: 'salut', start_ms: 100, end_ms: 350, speaker: 'S1', language: 'fr' }],
+    words: [{ text: 'salut', start_ms: 110, end_ms: 330, speaker: 'S1' }],
+  }));
+  const event = await recognize(new SpekoSTT({ speko, language: 'en' }), makeFrame());
+  expect(event.alternatives?.[0]).toMatchObject({
+    speakerId: 'S1', language: 'fr', sourceLanguages: ['fr'],
+    words: [{ text: 'salut', startTime: 0.11, endTime: 0.33, speakerId: 'S1' }],
+  });
+});
+
+it('does not infer a batch speaker when another segment is unattributed', async () => {
+  const segments = [
+    { text: 'hi', start_ms: 100, end_ms: 300, speaker: 'S1' },
+    { text: 'there', start_ms: 301, end_ms: 400 },
+  ];
+  const { speko } = makeFakeSpeko(transcribeResult({ text: 'hi there', segments }));
+  const event = await recognize(new SpekoSTT({ speko, language: 'en' }), makeFrame());
+  expect(event.alternatives?.[0]?.speakerId).toBeUndefined();
+  expect(event.alternatives?.[0]?.metadata).toEqual({ speko: { segments } });
+});
+
+it('refuses known unsafe or unsupported stream option combinations before connecting', () => {
+  const { speko } = makeFakeSpeko(transcribeResult({ text: 'hi' }));
+  const config = { speko, language: 'en', streaming: true, routerUrl: 'https://router.test', apiKey: 'sk_speko_test' };
+  expect(() => new SpekoSTT({ ...config, languageIdentification: true })).toThrow(/explicit Soniox/);
+  expect(() => new SpekoSTT({ ...config, diarization: true, routing: { mode: 'explicit', provider: 'deepgram', model: 'nova-3' } })).toThrow(/priced route/);
 });
