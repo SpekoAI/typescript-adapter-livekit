@@ -22,7 +22,7 @@ export async function loadRegisteredTools(
   return registered.flatMap((definition) => {
     const handler = handlers.get(definition.name);
     if (!handler) return [];
-    return [llm.tool({
+    return [llm.tool<unknown, llm.FunctionTool['parameters']>({
       name: definition.name,
       description: definition.description,
       parameters: definition.parameters as llm.FunctionTool['parameters'],
