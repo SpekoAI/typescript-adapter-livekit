@@ -56,5 +56,7 @@ createSpekoComponents({
   WAV, MP3 and resampling paths are gone.
 - Errors follow the router: its `retryable` flag decides whether LiveKit
   retries a request.
-- STT reports no confidence (always 1) and no word alignment; times come from
-  the router's segments.
+- STT carries word timing when the batch response supplies it. Streaming
+  `sttDiarization` and `sttLanguageIdentification` request speaker and spoken
+  language labels on supporting routes. Confidence is a placeholder (1), because
+  the router does not return a confidence score.

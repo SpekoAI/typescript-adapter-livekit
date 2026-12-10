@@ -899,3 +899,16 @@ describe('SpekoSpeechStream', () => {
     });
   });
 });
+
+it('passes through word times and attributed batch transcript labels', async () => {
+  const { speko } = makeFakeSpeko(transcribeResult({
+    text: 'salut',
+    segments: [{ text: 'salut', start_ms: 100, end_ms: 350, speaker: 'S1', language: 'fr' }],
+    words: [{ text: 'salut', start_ms: 110, end_ms: 330, speaker: 'S1' }],
+  }));
+  const event = await recognize(new SpekoSTT({ speko, language: 'en' }), makeFrame());
+  expect(event.alternatives?.[0]).toMatchObject({
+    speakerId: 'S1', sourceLanguages: ['fr'],
+    words: [{ text: 'salut', startTime: 0.11, endTime: 0.33, speakerId: 'S1' }],
+  });
+});

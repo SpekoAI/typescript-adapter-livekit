@@ -1,5 +1,5 @@
 import type { AudioBuffer } from '@livekit/agents';
-import { type APIConnectOptions, asLanguageCode, type LanguageCode, stt } from '@livekit/agents';
+import { type APIConnectOptions, asLanguageCode, type LanguageCode, stt, voice } from '@livekit/agents';
 import type { AudioFrame } from '@livekit/rtc-node';
 import type { Routing, Speko } from '@spekoai/sdk';
 
@@ -32,6 +32,10 @@ export interface SpekoSTTOptions {
    * mode throws at construction when keywords are set.
    */
   keywords?: readonly string[];
+  /** Ask the streaming router for speaker labels on routes that support them. */
+  diarization?: boolean;
+  /** Ask the streaming router for spoken-language labels on supporting routes. */
+  languageIdentification?: boolean;
   /**
    * Stream microphone audio over the router's `GET /v1/stt/stream` WebSocket.
    * When `true`, this STT declares `{ streaming: true }` and `stream()` holds
@@ -84,6 +88,8 @@ export class SpekoSTT extends stt.STT {
   readonly #sessionId: string | undefined;
   readonly #keywords: readonly string[] | undefined;
   readonly #streaming: boolean;
+  readonly #diarization: boolean;
+  readonly #languageIdentification: boolean;
   readonly #routerUrl: string | undefined;
   readonly #apiKey: string | undefined;
   readonly #createWebSocket: WebSocketFactory | undefined;
@@ -107,6 +113,9 @@ export class SpekoSTT extends stt.STT {
         'SpekoSTT: keywords need streaming mode (the router refuses STT options on batch transcription).',
       );
     }
+    if (!streaming && (options.diarization || options.languageIdentification)) {
+      throw new Error('SpekoSTT: diarization and language identification need streaming mode.');
+    }
     validateRouting(options.routing, 'SpekoSTT');
     if (streaming) {
       if (!options.routerUrl || !options.apiKey) {
@@ -123,6 +132,8 @@ export class SpekoSTT extends stt.STT {
     this.#sessionId = options.sessionId;
     this.#keywords = options.keywords && options.keywords.length > 0 ? options.keywords : undefined;
     this.#streaming = streaming;
+    this.#diarization = options.diarization === true;
+    this.#languageIdentification = options.languageIdentification === true;
     this.#routerUrl = options.routerUrl;
     this.#apiKey = options.apiKey;
     this.#createWebSocket = options.createWebSocket;
@@ -189,6 +200,15 @@ export class SpekoSTT extends stt.STT {
           endTime: segments.length > 0 ? segments[segments.length - 1]!.end_ms / 1000 : 0,
           // The router reports no confidence.
           confidence: 1,
+          ...transcriptLabels(segments),
+          ...(result.words?.length ? {
+            words: result.words.map((word) => voice.createTimedString({
+              text: word.text,
+              startTime: word.start_ms / 1000,
+              endTime: word.end_ms / 1000,
+              speakerId: word.speaker,
+            })),
+          } : {}),
         },
       ],
     };
@@ -214,6 +234,8 @@ export class SpekoSTT extends stt.STT {
       routing: this.#routing,
       sessionId: this.#sessionId,
       keywords: this.#keywords,
+      diarization: this.#diarization,
+      languageIdentification: this.#languageIdentification,
       ...(this.#createWebSocket ? { createWebSocket: this.#createWebSocket } : {}),
       ...(this.#reconnect ? { reconnect: this.#reconnect } : {}),
       ...(options?.connOptions ? { connOptions: options.connOptions } : {}),
@@ -254,6 +276,8 @@ interface SpekoSpeechStreamOptions {
   /** Session id for log tagging only. */
   readonly sessionId?: string;
   readonly keywords: readonly string[] | undefined;
+  readonly diarization?: boolean;
+  readonly languageIdentification?: boolean;
   readonly connOptions?: APIConnectOptions;
   /** Reconnect policy override; tests shrink the delays. */
   readonly reconnect?: Partial<ReconnectPolicy>;
@@ -266,7 +290,26 @@ interface RouterSegment {
   text: string;
   start_ms?: number;
   end_ms?: number;
+  speaker?: string;
+  language?: string;
 }
+
+function transcriptLabels(segments: RouterSegment[], speaker?: unknown): Pick<stt.SpeechData, 'speakerId' | 'sourceLanguages'> {
+  const speakers = new Set(segments.flatMap((segment) => typeof segment.speaker === 'string' && segment.speaker ? [segment.speaker] : []));
+  const speakerId = typeof speaker === 'string' && speaker ? speaker : speakers.size === 1 ? [...speakers][0] : undefined;
+  const languageDurations = new Map<string, number>();
+  for (const segment of segments) {
+    if (typeof segment.language !== 'string' || !segment.language) continue;
+    const duration = Math.max(0, (segment.end_ms ?? 0) - (segment.start_ms ?? 0));
+    languageDurations.set(segment.language, (languageDurations.get(segment.language) ?? 0) + duration);
+  }
+  const sourceLanguages = [...languageDurations].sort((a, b) => b[1] - a[1]).map(([language]) => asLanguageCode(language));
+  return {
+    ...(speakerId ? { speakerId } : {}),
+    ...(sourceLanguages.length ? { sourceLanguages } : {}),
+  };
+}
+
 
 /** The router's error body on a terminal `error` frame. */
 interface RouterErrorBody {
@@ -823,7 +866,7 @@ export class SpekoSpeechStream extends stt.SpeechStream {
             return;
           case 'transcript.final':
             // An interim final closes part of a segment still being spoken.
-            this.#emitTranscript(frame['text'], true, frame['segments'], frame['interim'] === true);
+            this.#emitTranscript(frame['text'], true, frame['segments'], frame['interim'] === true, frame['speaker']);
             if (frame['interim'] !== true && owedCommits.size > 0) answerCommit(frame['commit_id']);
             return;
           case 'session.closed':
@@ -921,7 +964,13 @@ export class SpekoSpeechStream extends stt.SpeechStream {
       audio: { encoding: 'pcm_s16le', sample_rate_hz: format.sampleRate, channels: format.channels },
       language: this.#opts.language,
       ...(this.#opts.routing !== undefined && { routing: routingWire(this.#opts.routing) }),
-      ...(this.#opts.keywords !== undefined && { options: { keywords: [...this.#opts.keywords] } }),
+      ...((this.#opts.keywords !== undefined || this.#opts.diarization || this.#opts.languageIdentification) && {
+        options: {
+          ...(this.#opts.keywords !== undefined && { keywords: [...this.#opts.keywords] }),
+          ...(this.#opts.diarization && { diarization: true }),
+          ...(this.#opts.languageIdentification && { language_identification: true }),
+        },
+      }),
     };
   }
 
@@ -935,7 +984,7 @@ export class SpekoSpeechStream extends stt.SpeechStream {
     };
   }
 
-  #emitTranscript(rawText: unknown, isFinal: boolean, rawSegments: unknown, interimFinal = false): void {
+  #emitTranscript(rawText: unknown, isFinal: boolean, rawSegments: unknown, interimFinal = false, speaker?: unknown): void {
     if (this.queue.closed) return;
     this.#framesReceived += 1;
     if (isFinal) this.#finalsReceived += 1;
@@ -946,16 +995,18 @@ export class SpekoSpeechStream extends stt.SpeechStream {
       if (isFinal) this.#emptyFinalsDropped += 1;
       return;
     }
-    const segments = (Array.isArray(rawSegments) ? (rawSegments as RouterSegment[]) : []).filter(
-      (s) => Number.isFinite(s.start_ms) && Number.isFinite(s.end_ms),
-    );
+    const segments = Array.isArray(rawSegments)
+      ? (rawSegments as RouterSegment[]).filter((segment) => segment && typeof segment === 'object')
+      : [];
+    const timed = segments.filter((segment) => Number.isFinite(segment.start_ms) && Number.isFinite(segment.end_ms));
     const speechData: stt.SpeechData = {
       language: this.#language,
       text,
-      startTime: segments.length > 0 ? segments[0]!.start_ms! / 1000 : 0,
-      endTime: segments.length > 0 ? segments[segments.length - 1]!.end_ms! / 1000 : 0,
+      startTime: timed.length > 0 ? timed[0]!.start_ms! / 1000 : 0,
+      endTime: timed.length > 0 ? timed[timed.length - 1]!.end_ms! / 1000 : 0,
       // The router reports no confidence.
       confidence: 1,
+      ...transcriptLabels(segments, speaker),
     };
     if (!this.#speaking) {
       this.#speaking = true;
