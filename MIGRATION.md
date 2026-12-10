@@ -58,5 +58,8 @@ createSpekoComponents({
   retries a request.
 - Batch STT can ask for word timing with `sttWordTimestamps`. `sttDiarization`
   requests speaker labels in either mode, and `sttLanguageIdentification` requests
-  spoken-language labels for streaming. Each requires a supporting model.
+  spoken-language labels with an explicit Soniox `stt-rt-v5` or `stt-rt-v6`
+  route. Batch options require SDK 1.0.0 built with native file options and
+  the matching router and Cell releases. Live keywords and diarization
+  exclude Deepgram until those routes have priced variants.
   Confidence is a placeholder (1), because the router does not return a score.

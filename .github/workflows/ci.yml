@@ -11,7 +11,7 @@ permissions:
 
 env:
   # SDK source pin for the native batch transcription options.
-  SDK_REF: 91a668357ad733f3b070dee021a0de24c4459956
+  SDK_REF: 71890ade171887716412feb577dc9f52d36f7ee4
 
 jobs:
   test:

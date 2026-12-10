@@ -63,6 +63,13 @@ export interface SpekoComponents {
   tts: tts.StreamAdapter;
 }
 
+class BatchSpeechStreamAdapter extends stt.StreamAdapter {
+  constructor(recognizer: SpekoSTT, vad: VAD) {
+    super(recognizer, vad);
+    this.updateCapabilities({ alignedTranscript: recognizer.capabilities.alignedTranscript ?? false });
+  }
+}
+
 /**
  * Build a `{ stt, llm, tts }` bundle for a LiveKit `voice.AgentSession`, all
  * three on the Speko router. `tts` is wrapped with `tts.StreamAdapter` and a
@@ -153,7 +160,7 @@ export function createSpekoComponents(options: CreateSpekoComponentsOptions): Sp
   const sentenceTokenizer = options.sentenceTokenizer ?? createDefaultSentenceTokenizer();
 
   return {
-    stt: sttStreaming ? spekoSTT : new stt.StreamAdapter(spekoSTT, options.vad),
+    stt: sttStreaming ? spekoSTT : new BatchSpeechStreamAdapter(spekoSTT, options.vad),
     llm: spekoLLM,
     tts: new tts.StreamAdapter(spekoTTS, sentenceTokenizer),
   };

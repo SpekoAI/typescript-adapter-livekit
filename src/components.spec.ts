@@ -39,10 +39,12 @@ describe('createSpekoComponents', () => {
       language: 'en',
       vad: makeFakeVAD(),
       sttStreaming: false,
+      sttWordTimestamps: true,
       ...streamingCreds,
     });
 
     expect(components.stt).toBeInstanceOf(stt.StreamAdapter);
+    expect(components.stt.capabilities.alignedTranscript).toBe('word');
     expect(components.llm).toBeInstanceOf(SpekoLLM);
     expect(components.tts).toBeInstanceOf(tts.StreamAdapter);
   });

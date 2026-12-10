@@ -31,7 +31,7 @@ export interface SpekoSTTOptions {
    * model that cannot honour them refuses the request.
    */
   keywords?: readonly string[];
-  /** Ask the streaming router for speaker labels on routes that support them. */
+  /** Ask for speaker labels on routes that support them. */
   diarization?: boolean;
   /** Ask the streaming router for spoken-language labels on supporting routes. */
   languageIdentification?: boolean;
@@ -124,7 +124,7 @@ export class SpekoSTT extends stt.STT {
     }
     this.#speko = options.speko;
     this.#language = options.language;
-    this.#routing = options.routing;
+    this.#routing = streaming ? streamingRouting(options) : options.routing;
     this.#sessionId = options.sessionId;
     this.#keywords = options.keywords && options.keywords.length > 0 ? options.keywords : undefined;
     this.#streaming = streaming;
@@ -198,12 +198,11 @@ export class SpekoSTT extends stt.STT {
       alternatives: [
         {
           text: result.text,
-          language: asLanguageCode(this.#language),
           startTime: segments.length > 0 ? segments[0]!.start_ms / 1000 : 0,
           endTime: segments.length > 0 ? segments[segments.length - 1]!.end_ms / 1000 : 0,
           // The router reports no confidence.
           confidence: 1,
-          ...transcriptLabels(segments),
+          ...transcriptLabels(segments, asLanguageCode(this.#language), batchSpeaker(segments)),
           ...(result.words?.length ? {
             words: result.words.map((word) => voice.createTimedString({
               text: word.text,
@@ -297,9 +296,29 @@ interface RouterSegment {
   language?: string;
 }
 
-function transcriptLabels(segments: RouterSegment[], speaker?: unknown): Pick<stt.SpeechData, 'speakerId' | 'sourceLanguages'> {
-  const speakers = new Set(segments.flatMap((segment) => typeof segment.speaker === 'string' && segment.speaker ? [segment.speaker] : []));
-  const speakerId = typeof speaker === 'string' && speaker ? speaker : speakers.size === 1 ? [...speakers][0] : undefined;
+function streamingRouting(options: SpekoSTTOptions): Routing | undefined {
+  const routing = options.routing;
+  const explicitProvider = routing?.mode === 'explicit' ? (routing.provider ?? routing.model.split('/')[0])?.trim().toLowerCase() : undefined;
+  const explicitModel = routing?.mode === 'explicit' ? routing.model.split('/').at(-1)?.trim() : undefined;
+  if (options.languageIdentification && (explicitProvider !== 'soniox' || !/^stt-rt-v[56]$/.test(explicitModel ?? ''))) {
+    throw new Error('SpekoSTT: spoken language identification requires an explicit Soniox stt-rt-v5 or stt-rt-v6 model.');
+  }
+  if (!options.diarization && !options.keywords?.length) return routing;
+  // Managed Deepgram has no priced live keyword or diarization variant. A router key alone does not establish BYOK.
+  if (routing?.mode === 'explicit') {
+    if (explicitProvider === 'deepgram') throw new Error('SpekoSTT: Deepgram live keywords and diarization require priced route support.');
+    return routing;
+  }
+  return { ...routing, mode: 'auto', deny_providers: [...new Set([...(routing?.deny_providers ?? []), 'deepgram'])] };
+}
+
+function batchSpeaker(segments: RouterSegment[]): string | undefined {
+  const speaker = segments[0]?.speaker;
+  return speaker && segments.every((segment) => segment.speaker === speaker) ? speaker : undefined;
+}
+
+function transcriptLabels(segments: RouterSegment[], hint: LanguageCode, speaker?: unknown): Pick<stt.SpeechData, 'language' | 'speakerId' | 'sourceLanguages' | 'metadata'> {
+  const speakerId = typeof speaker === 'string' && speaker ? speaker : undefined;
   const languageDurations = new Map<string, number>();
   for (const segment of segments) {
     if (typeof segment.language !== 'string' || !segment.language) continue;
@@ -308,8 +327,10 @@ function transcriptLabels(segments: RouterSegment[], speaker?: unknown): Pick<st
   }
   const sourceLanguages = [...languageDurations].sort((a, b) => b[1] - a[1]).map(([language]) => asLanguageCode(language));
   return {
+    language: sourceLanguages[0] ?? hint,
     ...(speakerId ? { speakerId } : {}),
     ...(sourceLanguages.length ? { sourceLanguages } : {}),
+    ...(segments.some((segment) => segment.speaker) ? { metadata: { speko: { segments } } } : {}),
   };
 }
 
@@ -1003,13 +1024,12 @@ export class SpekoSpeechStream extends stt.SpeechStream {
       : [];
     const timed = segments.filter((segment) => Number.isFinite(segment.start_ms) && Number.isFinite(segment.end_ms));
     const speechData: stt.SpeechData = {
-      language: this.#language,
       text,
       startTime: timed.length > 0 ? timed[0]!.start_ms! / 1000 : 0,
       endTime: timed.length > 0 ? timed[timed.length - 1]!.end_ms! / 1000 : 0,
       // The router reports no confidence.
       confidence: 1,
-      ...transcriptLabels(segments, speaker),
+      ...transcriptLabels(segments, this.#language, speaker),
     };
     if (!this.#speaking) {
       this.#speaking = true;

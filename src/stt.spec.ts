@@ -914,7 +914,25 @@ it('passes through word times and attributed batch transcript labels', async () 
   }));
   const event = await recognize(new SpekoSTT({ speko, language: 'en' }), makeFrame());
   expect(event.alternatives?.[0]).toMatchObject({
-    speakerId: 'S1', sourceLanguages: ['fr'],
+    speakerId: 'S1', language: 'fr', sourceLanguages: ['fr'],
     words: [{ text: 'salut', startTime: 0.11, endTime: 0.33, speakerId: 'S1' }],
   });
+});
+
+it('does not infer a batch speaker when another segment is unattributed', async () => {
+  const segments = [
+    { text: 'hi', start_ms: 100, end_ms: 300, speaker: 'S1' },
+    { text: 'there', start_ms: 301, end_ms: 400 },
+  ];
+  const { speko } = makeFakeSpeko(transcribeResult({ text: 'hi there', segments }));
+  const event = await recognize(new SpekoSTT({ speko, language: 'en' }), makeFrame());
+  expect(event.alternatives?.[0]?.speakerId).toBeUndefined();
+  expect(event.alternatives?.[0]?.metadata).toEqual({ speko: { segments } });
+});
+
+it('refuses known unsafe or unsupported stream option combinations before connecting', () => {
+  const { speko } = makeFakeSpeko(transcribeResult({ text: 'hi' }));
+  const config = { speko, language: 'en', streaming: true, routerUrl: 'https://router.test', apiKey: 'sk_speko_test' };
+  expect(() => new SpekoSTT({ ...config, languageIdentification: true })).toThrow(/explicit Soniox/);
+  expect(() => new SpekoSTT({ ...config, diarization: true, routing: { mode: 'explicit', provider: 'deepgram', model: 'nova-3' } })).toThrow(/priced route/);
 });

@@ -115,7 +115,7 @@ const streamingSTT = new SpekoSTT({
   streaming: true,
   routerUrl,
   apiKey,
-  keywords: ['Speko'], // streaming only
+  keywords: ['Speko'],
 });
 
 // Batch STT (the default for direct construction) must be wrapped.
@@ -142,7 +142,11 @@ const spekoTTS = new tts.StreamAdapter(
   or audio has reached LiveKit, a failure is not retried at all. Tool calls are
   handed to LiveKit only when the response completes.
 - **STT keywords** (at most 100 terms of at most 64 characters) are sent to
-  eligible models. Native batch options require a supporting router release.
+  eligible models. Batch keywords, speaker labels and word timing require
+  a supporting router and Cell release and SDK 1.0.0 built with native file
+  options. Live keywords and diarization exclude Deepgram while its paid
+  variants are unavailable. Live language identification requires a signed
+  explicit Soniox `stt-rt-v5` or `stt-rt-v6` profile.
 - **STT input.** Mono 16-bit PCM at the rate of the LiveKit frames; the
   streaming session declares that rate in `session.configure`, so the socket
   opens when the first frame arrives. An interim final (part of a long segment)
