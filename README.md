@@ -133,7 +133,8 @@ const spekoTTS = new tts.StreamAdapter(
 
 - **Keys and hosts.** Every call goes to the router with your `sk_speko_` key:
   the LLM and batch STT through `speko`, and the TTS and streaming STT
-  sockets with the `routerUrl` and `apiKey` you pass. Nothing goes to the cell.
+  sockets with the `routerUrl` and `apiKey` you pass. For registered tools, set
+  the client's `baseUrl` (or `SPEKO_API_URL`) and use a key with `speko:read`.
   The sockets refuse, at construction, a `routerUrl` that is not an absolute
   http(s) URL and a key without the `sk_speko_` prefix.
 - **No double runs.** Each LLM turn and each TTS sentence keeps one

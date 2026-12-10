@@ -24,7 +24,7 @@ the `next` dist-tag: `npm install @spekoai/adapter-livekit@next @spekoai/sdk@nex
 | `sttOptions.language` (a provider language apart from the intent's) | Removed: `language` is the one language of the call |
 | `ttsOptions.speed`, `ttsOptions.instructions` | `ttsOptions.providerOptions`, e.g. `{ cartesia: { speed: 1.1 } }` or `{ elevenlabs: { speed: 1.1 } }`; the router does not admit instructions yet |
 | `sessionId` sent with each request for usage attribution | `sessionId` tags local log lines only |
-| Registered tools for a LiveKit agent | `loadRegisteredTools(speko, agentId, handlers)` loads the available definitions and exposes the names with worker handlers. Pass the returned tools to the LiveKit Agent. Speko-managed execution requires a cell-admitted session and remains in that worker's tool path. |
+| Registered tools for a LiveKit agent | Configure `new Speko({ apiKey, baseUrl, routerUrl })` with `speko:read`. `loadRegisteredTools(speko, agentId, handlers)` loads available definitions and exposes the names with worker handlers and supported object schemas. Pass the returned tools to the LiveKit Agent. Speko-managed execution requires a cell-admitted session and remains in that worker's tool path. |
 | Peers `@livekit/agents` ^1.2, `@livekit/rtc-node` ^0.13 | `@livekit/agents` >=1.9.1 <2, `@livekit/rtc-node` ^1.1 (1.9.1 is the first LiveKit release that reports a failed TTS request without an unhandled rejection) |
 | `ttsOptions` | `{ sampleRate?, providerOptions? }`; `providerOptions` is the router's `provider_options`, keyed by provider |
 

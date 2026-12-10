@@ -22,10 +22,18 @@ export async function loadRegisteredTools(
   return registered.flatMap((definition) => {
     const handler = handlers.get(definition.name);
     if (!handler) return [];
+    const parameters = definition.parameters;
+    // JSON extensions named like Zod internals confuse LiveKit's schema discriminator.
+    if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters) ||
+        '_zod' in parameters || '_def' in parameters ||
+        (parameters['type'] !== undefined && parameters['type'] !== 'object')) {
+      console.warn('[Speko] Skipping unsupported registered tool schema', { agentId, toolId: definition.id });
+      return [];
+    }
     return [llm.tool({
       name: definition.name,
       description: definition.description,
-      parameters: definition.parameters as llm.FunctionTool['parameters'],
+      parameters: { ...parameters, type: 'object' } as llm.FunctionTool['parameters'],
       execute: (args, context) => handler(args, { ...context, agentId, toolId: definition.id }),
     // Raw JSON schemas have no static argument shape. LiveKit supplies JSON
     // object arguments and the worker handler validates its own schema.
