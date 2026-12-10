@@ -31,9 +31,10 @@ export interface CreateSpekoComponentsOptions {
   tools?: FunctionTool[];
   /** Optional TTS tuning, fixed for the lifetime of the bundle. */
   ttsOptions?: { sampleRate?: number; providerOptions?: ProviderOptions };
-  /** Domain words to bias STT toward. Streaming STT only (sttStreaming: false with keywords throws). */
+  /** Domain words to bias STT toward on eligible models. */
   sttKeywords?: string[];
   sttDiarization?: boolean;
+  sttWordTimestamps?: boolean;
   sttLanguageIdentification?: boolean;
   /**
    * Use the router's streaming STT WebSocket (`GET /v1/stt/stream`) instead of
@@ -115,6 +116,7 @@ export function createSpekoComponents(options: CreateSpekoComponentsOptions): Sp
     ...(options.sessionId !== undefined && { sessionId: options.sessionId }),
     ...(options.sttKeywords !== undefined &&
       options.sttKeywords.length > 0 && { keywords: options.sttKeywords }),
+    ...(options.sttWordTimestamps !== undefined && { wordTimestamps: options.sttWordTimestamps }),
     ...(options.sttDiarization !== undefined && { diarization: options.sttDiarization }),
     ...(options.sttLanguageIdentification !== undefined && { languageIdentification: options.sttLanguageIdentification }),
     ...(sttStreaming && { streaming: true, routerUrl: options.routerUrl, apiKey: options.apiKey }),

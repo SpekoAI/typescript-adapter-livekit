@@ -80,7 +80,7 @@ describe('createSpekoComponents', () => {
     ).toThrow(/language is required/);
   });
 
-  it('refuses STT keywords in batch mode, where the router takes no STT options', () => {
+  it('accepts STT keywords in batch and streaming mode', () => {
     const base = {
       speko: makeFakeSpeko().speko,
       language: 'en',
@@ -88,7 +88,7 @@ describe('createSpekoComponents', () => {
       sttKeywords: ['Speko'],
       ...streamingCreds,
     };
-    expect(() => createSpekoComponents({ ...base, sttStreaming: false })).toThrow(/keywords need streaming/);
+    expect(() => createSpekoComponents({ ...base, sttStreaming: false })).not.toThrow();
     expect(() => createSpekoComponents(base)).not.toThrow();
     expect(() => createSpekoComponents({ ...base, sttKeywords: [], sttStreaming: false })).not.toThrow();
   });

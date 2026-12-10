@@ -20,7 +20,7 @@ the `next` dist-tag: `npm install @spekoai/adapter-livekit@next @spekoai/sdk@nex
 | `optimizeFor: 'latency'` (and the other values) | `routing: { mode: 'auto', objective: 'latency' }` |
 | `constraints` (allowed or pinned providers) | `routing: { mode: 'auto', allow_providers, deny_providers }`, or `{ mode: 'explicit', provider, model }` to pin one model |
 | Failover across providers | The router fails over inside an `auto` routing's provider set; `explicit` routing has none |
-| `sttOptions.keywords` | `sttKeywords`, streaming STT only; with `sttStreaming: false` it throws |
+| `sttOptions.keywords` | `sttKeywords` on eligible models; batch needs a router release with native file options |
 | `sttOptions.language` (a provider language apart from the intent's) | Removed: `language` is the one language of the call |
 | `ttsOptions.speed`, `ttsOptions.instructions` | `ttsOptions.providerOptions`, e.g. `{ cartesia: { speed: 1.1 } }` or `{ elevenlabs: { speed: 1.1 } }`; the router does not admit instructions yet |
 | `sessionId` sent with each request for usage attribution | `sessionId` tags local log lines only |
@@ -56,7 +56,7 @@ createSpekoComponents({
   WAV, MP3 and resampling paths are gone.
 - Errors follow the router: its `retryable` flag decides whether LiveKit
   retries a request.
-- STT carries word timing when the batch response supplies it. Streaming
-  `sttDiarization` and `sttLanguageIdentification` request speaker and spoken
-  language labels on supporting routes. Confidence is a placeholder (1), because
-  the router does not return a confidence score.
+- Batch STT can ask for word timing with `sttWordTimestamps`. `sttDiarization`
+  requests speaker labels in either mode, and `sttLanguageIdentification` requests
+  spoken-language labels for streaming. Each requires a supporting model.
+  Confidence is a placeholder (1), because the router does not return a score.

@@ -104,10 +104,16 @@ describe('SpekoSTT batch', () => {
     expect(errors[0]!.recoverable).toBe(true);
   });
 
-  it('refuses keywords, which the router takes only on streaming', () => {
-    const { speko } = makeFakeSpeko();
-    expect(() => new SpekoSTT({ speko, language: 'en', keywords: ['Speko'] })).toThrow(/keywords need streaming/);
-    expect(() => new SpekoSTT({ speko, language: 'en', keywords: [] })).not.toThrow();
+  it('forwards opted-in native batch options', async () => {
+    const { speko, transcribe } = makeFakeSpeko();
+    const adapter = new SpekoSTT({
+      speko, language: 'en', keywords: ['Speko'], diarization: true, wordTimestamps: true,
+    });
+    expect(adapter.capabilities.alignedTranscript).toBe(true);
+    await recognize(adapter, makeFrame());
+    expect(transcribe.mock.calls[0]?.[1]?.options).toEqual({
+      keywords: ['Speko'], diarization: true, word_timestamps: true,
+    });
   });
 
   it('throws a clear error when stream() is called directly', () => {

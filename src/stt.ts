@@ -1,7 +1,7 @@
 import type { AudioBuffer } from '@livekit/agents';
 import { type APIConnectOptions, asLanguageCode, type LanguageCode, stt, voice } from '@livekit/agents';
 import type { AudioFrame } from '@livekit/rtc-node';
-import type { Routing, Speko } from '@spekoai/sdk';
+import type { BatchTranscriptionOptions, Routing, Speko } from '@spekoai/sdk';
 
 import { framesToWav } from './audio.js';
 import { sdkFailure } from './errors.js';
@@ -28,14 +28,15 @@ export interface SpekoSTTOptions {
   sessionId?: string;
   /**
    * Vocabulary-biasing terms, at most 100 of at most 64 characters. A routed
-   * model that cannot honour them refuses the session. Streaming only: batch
-   * mode throws at construction when keywords are set.
+   * model that cannot honour them refuses the request.
    */
   keywords?: readonly string[];
   /** Ask the streaming router for speaker labels on routes that support them. */
   diarization?: boolean;
   /** Ask the streaming router for spoken-language labels on supporting routes. */
   languageIdentification?: boolean;
+  /** Request word-level timing on eligible native batch models only. */
+  wordTimestamps?: boolean;
   /**
    * Stream microphone audio over the router's `GET /v1/stt/stream` WebSocket.
    * When `true`, this STT declares `{ streaming: true }` and `stream()` holds
@@ -90,6 +91,7 @@ export class SpekoSTT extends stt.STT {
   readonly #streaming: boolean;
   readonly #diarization: boolean;
   readonly #languageIdentification: boolean;
+  readonly #batchOptions: BatchTranscriptionOptions | undefined;
   readonly #routerUrl: string | undefined;
   readonly #apiKey: string | undefined;
   readonly #createWebSocket: WebSocketFactory | undefined;
@@ -102,19 +104,13 @@ export class SpekoSTT extends stt.STT {
 
   constructor(options: SpekoSTTOptions) {
     const streaming = options.streaming ?? false;
-    // The router sends segment timings, not word timings, so this STT never
-    // claims word-aligned transcripts.
-    super({ streaming, interimResults: streaming, alignedTranscript: false });
+    super({ streaming, interimResults: streaming, alignedTranscript: !streaming && options.wordTimestamps === true });
     validateLanguage(options.language);
-    if (!streaming && options.keywords !== undefined && options.keywords.length > 0) {
-      // The router's batch POST /v1/transcribe takes no STT options; keywords
-      // ride only on the streaming session.configure.
-      throw new Error(
-        'SpekoSTT: keywords need streaming mode (the router refuses STT options on batch transcription).',
-      );
+    if (!streaming && options.languageIdentification) {
+      throw new Error('SpekoSTT: spoken language identification needs streaming mode.');
     }
-    if (!streaming && (options.diarization || options.languageIdentification)) {
-      throw new Error('SpekoSTT: diarization and language identification need streaming mode.');
+    if (streaming && options.wordTimestamps) {
+      throw new Error('SpekoSTT: word timings need batch mode.');
     }
     validateRouting(options.routing, 'SpekoSTT');
     if (streaming) {
@@ -134,6 +130,12 @@ export class SpekoSTT extends stt.STT {
     this.#streaming = streaming;
     this.#diarization = options.diarization === true;
     this.#languageIdentification = options.languageIdentification === true;
+    const batchOptions = {
+      ...(this.#keywords && { keywords: [...this.#keywords] }),
+      ...(options.diarization && { diarization: true }),
+      ...(options.wordTimestamps && { word_timestamps: true }),
+    };
+    this.#batchOptions = !streaming && Object.keys(batchOptions).length ? batchOptions : undefined;
     this.#routerUrl = options.routerUrl;
     this.#apiKey = options.apiKey;
     this.#createWebSocket = options.createWebSocket;
@@ -157,6 +159,7 @@ export class SpekoSTT extends stt.STT {
     try {
       result = await this.#speko.transcribe(wav, {
         language: this.#language,
+        ...(this.#batchOptions && { options: this.#batchOptions }),
         ...(this.#routing !== undefined && { routing: this.#routing }),
         ...(abortSignal !== undefined && { signal: abortSignal }),
       });

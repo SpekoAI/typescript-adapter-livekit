@@ -141,9 +141,8 @@ const spekoTTS = new tts.StreamAdapter(
   admitted is refused rather than run and billed twice. Once text, a tool call
   or audio has reached LiveKit, a failure is not retried at all. Tool calls are
   handed to LiveKit only when the response completes.
-- **STT keywords** (at most 100 terms of at most 64 characters) are sent on the
-  streaming session only. The router takes no STT options on batch
-  transcription, so `keywords` with batch STT throws at construction.
+- **STT keywords** (at most 100 terms of at most 64 characters) are sent to
+  eligible models. Native batch options require a supporting router release.
 - **STT input.** Mono 16-bit PCM at the rate of the LiveKit frames; the
   streaming session declares that rate in `session.configure`, so the socket
   opens when the first frame arrives. An interim final (part of a long segment)

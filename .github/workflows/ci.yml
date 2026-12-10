@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 env:
-  # typescript-sdk next (1.0.0, with #3 and #4). Move it when next moves.
-  SDK_REF: 123354ac7978ed52fffa105ef244c083be2484d0
+  # SDK source pin for the native batch transcription options.
+  SDK_REF: 91a668357ad733f3b070dee021a0de24c4459956
 
 jobs:
   test:
