@@ -457,6 +457,40 @@ describe('SpekoSpeechStream', () => {
     expect(finals(got)[0]!.alternatives?.[0]).toMatchObject({ text: 'hello', startTime: 1.5, endTime: 2, confidence: 1 });
   });
 
+  it('restores live confidence and word timings from the router', async () => {
+    const { createWebSocket } = scriptedFactory((ws) => {
+      readyOnConfigure(ws, (s) => {
+        s.deliver({
+          type: 'transcript.delta',
+          text: 'hel',
+          confidence: 0,
+          words: [{ text: 'hel', start_ms: 0, end_ms: 40 }],
+        });
+        s.deliver({
+          type: 'transcript.final',
+          text: 'hello',
+          confidence: 0.7,
+          words: [{ text: 'hello', start_ms: 0, end_ms: 120, confidence: 0.8 }, { text: 'untimed' }],
+        });
+      });
+      ws.open();
+    });
+    const stream = makeStream(createWebSocket);
+    const { got, done } = collect(stream);
+    stream.pushFrame(speechFrame());
+    await vi.waitFor(() => expect(finals(got)).toHaveLength(1), { timeout: 2000, interval: 5 });
+    stream.close();
+    await done;
+
+    expect(got[1]?.alternatives?.[0]).toMatchObject({ confidence: 0, startTime: 0, endTime: 0.04 });
+    expect(finals(got)[0]?.alternatives?.[0]).toMatchObject({
+      confidence: 0.7,
+      startTime: 0,
+      endTime: 0.12,
+      words: [{ text: 'hello', startTime: 0, endTime: 0.12, confidence: 0.8 }],
+    });
+  });
+
   it('drops an empty final outside speech', async () => {
     const { createWebSocket } = scriptedFactory((ws) => {
       readyOnConfigure(ws, (s) => {
