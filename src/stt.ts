@@ -203,8 +203,7 @@ export class SpekoSTT extends stt.STT {
           text: result.text,
           startTime: segments.length > 0 ? segments[0]!.start_ms / 1000 : 0,
           endTime: segments.length > 0 ? segments[segments.length - 1]!.end_ms / 1000 : 0,
-          // The router reports no confidence.
-          confidence: 1,
+          confidence: providerConfidence((result as { confidence?: unknown }).confidence) ?? 1,
           ...transcriptLabels(segments, asLanguageCode(this.#language), batchSpeaker(segments)),
           ...(result.words?.length ? {
             words: result.words.map((word) => voice.createTimedString({
@@ -297,6 +296,30 @@ interface RouterSegment {
   end_ms?: number;
   speaker?: string;
   language?: string;
+}
+
+function providerConfidence(value: unknown): number | undefined {
+  return typeof value === 'number' && value >= 0 && value <= 1 ? value : undefined;
+}
+
+function timedRouterWords(value: unknown): ReturnType<typeof voice.createTimedString>[] {
+  if (!Array.isArray(value)) return [];
+  const words: ReturnType<typeof voice.createTimedString>[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const { text, start_ms: start, end_ms: end, confidence, speaker } = item as Record<string, unknown>;
+    if (typeof text !== 'string' || !text || typeof start !== 'number' || typeof end !== 'number' ||
+      !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) continue;
+    const score = providerConfidence(confidence);
+    words.push(voice.createTimedString({
+      text,
+      startTime: start / 1000,
+      endTime: end / 1000,
+      ...(score !== undefined && { confidence: score }),
+      ...(typeof speaker === 'string' && { speakerId: speaker }),
+    }));
+  }
+  return words;
 }
 
 function snapshotRouting(routing: Routing | undefined): Routing | undefined {
@@ -922,11 +945,11 @@ export class SpekoSpeechStream extends stt.SpeechStream {
             markReady();
             return;
           case 'transcript.delta':
-            this.#emitTranscript(frame['text'], false, frame['segments']);
+            this.#emitTranscript(frame, false);
             return;
           case 'transcript.final':
             // An interim final closes part of a segment still being spoken.
-            this.#emitTranscript(frame['text'], true, frame['segments'], frame['interim'] === true, frame['speaker']);
+            this.#emitTranscript(frame, true);
             if (frame['interim'] !== true && owedCommits.size > 0) answerCommit(frame['commit_id']);
             return;
           case 'session.closed':
@@ -1044,28 +1067,30 @@ export class SpekoSpeechStream extends stt.SpeechStream {
     };
   }
 
-  #emitTranscript(rawText: unknown, isFinal: boolean, rawSegments: unknown, interimFinal = false, speaker?: unknown): void {
+  #emitTranscript(frame: Record<string, unknown>, isFinal: boolean): void {
     if (this.queue.closed) return;
     this.#framesReceived += 1;
     if (isFinal) this.#finalsReceived += 1;
-    const text = typeof rawText === 'string' ? rawText : '';
+    const text = typeof frame['text'] === 'string' ? frame['text'] : '';
     // A final answering a commit may be empty. Outside speech it carries
     // nothing; inside speech it still closes the turn.
     if (!text && (!isFinal || !this.#speaking)) {
       if (isFinal) this.#emptyFinalsDropped += 1;
       return;
     }
+    const rawSegments = frame['segments'];
     const segments = Array.isArray(rawSegments)
       ? (rawSegments as RouterSegment[]).filter((segment) => segment && typeof segment === 'object')
       : [];
     const timed = segments.filter((segment) => Number.isFinite(segment.start_ms) && Number.isFinite(segment.end_ms));
+    const words = timedRouterWords(frame['words']);
     const speechData: stt.SpeechData = {
       text,
-      startTime: timed.length > 0 ? timed[0]!.start_ms! / 1000 : 0,
-      endTime: timed.length > 0 ? timed[timed.length - 1]!.end_ms! / 1000 : 0,
-      // The router reports no confidence.
-      confidence: 1,
-      ...transcriptLabels(segments, this.#language, speaker),
+      startTime: words[0]?.startTime ?? (timed.length > 0 ? timed[0]!.start_ms! / 1000 : 0),
+      endTime: words.at(-1)?.endTime ?? (timed.length > 0 ? timed[timed.length - 1]!.end_ms! / 1000 : 0),
+      confidence: providerConfidence(frame['confidence']) ?? 1,
+      ...transcriptLabels(segments, this.#language, frame['speaker']),
+      ...(words.length > 0 && { words }),
     };
     if (!this.#speaking) {
       this.#speaking = true;
@@ -1075,7 +1100,7 @@ export class SpekoSpeechStream extends stt.SpeechStream {
       this.queue.put({ type: stt.SpeechEventType.FINAL_TRANSCRIPT, alternatives: [speechData] });
       this.#transcriptsEmitted += 1;
       // The turn stays open until the segment's last final.
-      if (!interimFinal) {
+      if (frame['interim'] !== true) {
         this.#speaking = false;
         this.queue.put({ type: stt.SpeechEventType.END_OF_SPEECH });
       }

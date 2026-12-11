@@ -54,6 +54,10 @@ createSpekoComponents({
 - TTS streams 16-bit mono PCM at `ttsOptions.sampleRate` from every provider
   over the router's `/v1/tts/stream`, played as it arrives as in 0.x; the 0.x
   WAV, MP3 and resampling paths are gone.
+- Live STT maps the router's optional provider confidence and timed words onto
+  LiveKit's speech alternatives. When the provider sends no confidence, the
+  adapter uses the existing default of 1. Native streaming still advertises
+  an unaligned transcript capability to LiveKit.
 - Errors follow the router: its `retryable` flag decides whether LiveKit
   retries a request.
 - Batch STT can ask for word timing with `sttWordTimestamps`. `sttDiarization`
@@ -62,4 +66,4 @@ createSpekoComponents({
   route. Batch options require SDK 1.0.0 built with native file options and
   the matching router and Cell releases. Live keywords and diarization
   exclude Deepgram until those routes have priced variants.
-  Confidence is a placeholder (1), because the router does not return a score.
+  Batch transcription uses the provider score when available and defaults to 1.
